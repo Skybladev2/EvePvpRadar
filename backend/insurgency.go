@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"io"
+	"os"
 	"log"
 	"net/http"
 	"strconv"
@@ -212,6 +213,10 @@ func refreshLawlessSystems() time.Duration {
 // startInsurgencyRefresher keeps the lawless-system set fresh in the background. In mock mode it
 // seeds a lowsec system so the badge/filter can be exercised without network access.
 func startInsurgencyRefresher() {
+	if !mockData && os.Getenv("KILL_CORPUS") != "" {
+		// Offline corpus mode: do not poll the live insurgency feed.
+		return
+	}
 	if mockData {
 		// Tama (lowsec) is already part of the mock kill set; marking it lawless shows the badge.
 		// The highsec mock system has no station, so its stargate kill is only valid through the

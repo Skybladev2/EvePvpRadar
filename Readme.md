@@ -36,6 +36,13 @@ For clean build:
 IMAGE_TAG=$(git rev-parse HEAD) docker compose build --no-cache && IMAGE_TAG=$(git rev-parse HEAD) docker compose up --force-recreate
 ```
 
+## Rust backend port
+
+`rust-backend/` contains a Rust port of the Go backend with the same routes,
+SDE inputs, route semantics, killmail processing, and server-rendered HTML.
+Benchmarks comparing both backends are in `benchdata/` (see
+`benchdata/RESULTS.md`).
+
 ## Performance optimization
 
 This application was optimized using techniques from this video: https://www.youtube.com/watch?v=-Ln-8QM8KhQ

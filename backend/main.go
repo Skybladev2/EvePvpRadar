@@ -1119,6 +1119,9 @@ func refreshTheraAndGetFingerprint() string {
 	if globalRouteFinder == nil {
 		return ""
 	}
+	if os.Getenv("KILL_CORPUS") != "" {
+		return globalRouteFinder.GetTheraSignaturesFingerprint()
+	}
 	globalRouteFinder.EnsureTheraSignaturesFresh()
 	return fmt.Sprintf("%s|layout:%d", globalRouteFinder.GetTheraSignaturesFingerprint(), routeLayoutGeneration.Load())
 }
@@ -1509,7 +1512,7 @@ func esiCharacterNameFailureMsg(characterID int, _ string) string {
 // Respects ESI rate limits: staggered requests, limited concurrency.
 // IMPORTANT: single-attempt only (no retries). Failures are cached briefly (negative cache).
 func resolveCharacterNames(ids []int) (map[int]string, map[int]string) {
-	if mockData {
+	if mockData || os.Getenv("BENCH_MOCK_NAMES") == "1" {
 		names := make(map[int]string, len(ids))
 		for _, id := range ids {
 			if id != 0 {
@@ -2098,8 +2101,10 @@ func startup(mw io.Writer) {
 
 	// Refresh the SDE before loading data. This checks table versions even
 	// when generated/ caches let the individual parsers skip SDE reads.
-	if err := ensureSDE(); err != nil {
-		fmt.Fprintln(mw, "SDE initialization failed:", err)
+	if os.Getenv("KILL_CORPUS") == "" {
+		if err := ensureSDE(); err != nil {
+			fmt.Fprintln(mw, "SDE initialization failed:", err)
+		}
 	}
 	parseSystems(mw)
 	loadStations(mw)
@@ -7675,9 +7680,10 @@ func main() {
 	loadPageStyles()
 	startup(mw)
 
+	offlineCorpus := os.Getenv("KILL_CORPUS") != ""
 	// Fetch Thera signatures immediately on startup (without delay)
 	// In dev mode, mock Thera signatures are set up in loadMockData
-	if globalRouteFinder != nil && !mockData {
+	if globalRouteFinder != nil && !mockData && !offlineCorpus {
 		globalRouteFinder.ForceFetchTheraSignatures()
 		signatureCount := globalRouteFinder.GetTheraSignaturesCount()
 		log.Printf("Fetched Thera signatures on startup: %d active connections", signatureCount)
@@ -7701,6 +7707,17 @@ func main() {
 	// Full recalc only when backfill completes or stream hits 404 (natural pause). Stream killmails are calculated via callback.
 	killmailCache.SetAfterBackfillCallback(EnsureRecalculated)
 	killmailCache.SetOnStream404Callback(EnsureRecalculated)
+
+	// Offline benchmark corpus: loads a shared Go/Rust fixture, skips R2Z2.
+	if corpusPath := os.Getenv("KILL_CORPUS"); corpusPath != "" {
+		if n, err := loadBenchCorpusIntoCache(corpusPath); err != nil {
+			log.Printf("Failed to load KILL_CORPUS %s: %v", corpusPath, err)
+		} else {
+			log.Printf("Loaded %d killmails from KILL_CORPUS %s", n, corpusPath)
+			EnsureRecalculated()
+			killmailCache.SetWarmupComplete()
+		}
+	}
 
 	// Load mock data in development mode
 	if mockData {
@@ -7734,23 +7751,29 @@ func main() {
 			log.Printf("Metrics server error: %v", err)
 		}
 	}()
-	if !mockData {
+	if !mockData && !offlineCorpus {
 		log.Println("Waiting 12s for initial Prometheus scrape so R2Z2 backfill is visible in rate panels...")
 		time.Sleep(12 * time.Second)
 	}
 
-	killmailCache.Start()
-	log.Println("zKillboard cache service started")
+	if !offlineCorpus {
+		killmailCache.Start()
+		log.Println("zKillboard cache service started")
+	} else {
+		log.Println("KILL_CORPUS mode: R2Z2 stream disabled")
+	}
 
 	// Keep lawless-system data (insurgency corruptionState=5) fresh in the background.
 	startInsurgencyRefresher()
 
-	// Set up Thera update listener
-	setupTheraUpdateListener()
-	log.Println("Thera update listener started")
+	if !offlineCorpus {
+		// Set up Thera update listener
+		setupTheraUpdateListener()
+		log.Println("Thera update listener started")
 
-	// Re-check the SDE stargate layout periodically and rebuild routing data when it changes.
-	startStargateLayoutRefresher()
+		// Re-check the SDE stargate layout periodically and rebuild routing data when it changes.
+		startStargateLayoutRefresher()
+	}
 
 	fmt.Fprintln(mw, "Startup time: ", time.Since(startTime))
 	fmt.Fprintf(mw, "Server is listening on port %s (metrics on %s)...\n", port, metricsPort)      // #nosec G705 -- log output, not HTML

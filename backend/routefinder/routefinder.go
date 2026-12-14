@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -549,6 +550,9 @@ func (rf *RouteFinder) theraRefreshNeeded() bool {
 // It never blocks the caller, so request paths stay responsive when EVE Scout is slow
 // or unreachable. Concurrent callers are collapsed by the single-flight fetch lock.
 func (rf *RouteFinder) triggerTheraRefresh() {
+	if os.Getenv("KILL_CORPUS") != "" {
+		return
+	}
 	if !rf.theraRefreshNeeded() {
 		return
 	}

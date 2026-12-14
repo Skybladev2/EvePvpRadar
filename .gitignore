@@ -20,3 +20,6 @@ agents/
 TODO.md
 clear-registry-images.sh
 generate-env-stands.sh
+
+# Rust build output (Rust backend port)
+rust-backend/target/
