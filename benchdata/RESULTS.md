@@ -10,11 +10,11 @@ killmails, six mock Thera links, no live esi/eve-scout network calls.
 
 | Workload | Go | Rust | Speedup |
 | --- | ---: | ---: | ---: |
-| Load systems JSON + build route graph | 35.08 ms | 10.05 ms | 3.5× |
-| BFS: 65 sources × 15 jumps | 6.52 ms | 1.35 ms | 4.8× |
-| Thera-aware shortest route: 32 pairs | 6.11 ms | 1.57 ms | 3.9× |
-| Precalc rebuild: 2,449 killmails | 1,051 ms | 300 ms | 3.5× |
-| Render near-trade-hubs HTML: 205 systems | 40.6 ms | 22.7 ms | 1.8× |
+| Load systems JSON + build route graph | 35.30 ms | 9.40 ms | 3.8× |
+| BFS: 65 sources × 15 jumps | 6.09 ms | 1.23 ms | 5.0× |
+| Thera-aware shortest route: 32 pairs | 5.92 ms | 1.48 ms | 4.0× |
+| Precalc rebuild: 2,449 killmails | 1,022 ms | 290 ms | 3.5× |
+| Render near-trade-hubs HTML: 205 systems | 44.1 ms | 22.2 ms | 2.0× |
 
 Both render sets contained the same 205 systems; route rows and killmail counts
 matched. In a load-free diff of `/api/near_trade_hubs.html`, the only difference

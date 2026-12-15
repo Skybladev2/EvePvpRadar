@@ -38,8 +38,17 @@ IMAGE_TAG=$(git rev-parse HEAD) docker compose build --no-cache && IMAGE_TAG=$(g
 
 ## Rust backend port
 
-`rust-backend/` contains a Rust port of the Go backend with the same routes,
-SDE inputs, route semantics, killmail processing, and server-rendered HTML.
+`backend/` is the primary Rust backend. It keeps the routes, SDE inputs, route
+semantics, killmail processing, and server-rendered HTML of the original Go
+implementation, which is preserved in `backend-go/` as a backup.
+
+Build and run the Rust backend with the usual scripts (`./build.sh prod`,
+`./build-and-start.sh test`, `start.sh`). To build the Go backup instead:
+
+```bash
+BACKEND_IMPL=go ./build.sh test
+```
+
 Benchmarks comparing both backends are in `benchdata/` (see
 `benchdata/RESULTS.md`).
 

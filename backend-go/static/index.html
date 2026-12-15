@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="description" content="Find Eve Online PvP opportunities nearby at easily engageable locations like stargates and stations.">
+    <title>Eve PvP Radar</title>
+    <link rel="icon" type="image/svg+xml" href="favicon.svg" sizes="any">
+    <meta name="container-tag" content="[[.ContainerTag]]">
+    [[.ShipIconsStyle]]
+    [[.MilitiaIconsStyle]]
+    [[.TradeHubFilterCSS]]
+    [[.PageStyles]]
+    <style>
+        @media (max-width: 400px) {
+            #eve-login-button img {
+                content: url("[[.LoginImageSmallDataURI]]") !important;
+                height: 30px !important;
+            }
+        }
+    </style>
+</head>
+<body>
+    <template id="pilot-running-icon-template">[[.PilotRunningIconHTML]]</template>
+    <template id="pilot-standing-icon-template">[[.PilotStandingIconHTML]]</template>
+    <template id="pilot-filter-icon-template">[[.FilterIconHTML]]</template>
+    <header id="app-header">
+        <h1>Eve PvP Radar</h1>
+        <div id="auth-container">
+            <div id="auth-logged-out" style="display: none;">
+                <a href="#" id="eve-login-button" style="display: inline-block; text-decoration: none;">
+                    <img src="[[.LoginImageLargeDataURI]]" 
+                         alt="Log in with EVE Online" 
+                         style="height: 45px; width: auto; border: none; cursor: pointer;"
+                         onerror="this.style.display='none'; this.nextElementSibling.style.display='inline-block';">
+                    <span style="display: none; background-color: #1a1a1a; color: #e0e0e0; padding: 0.625rem 1.25rem; border: 2px solid #6ab7ff; border-radius: 4px; cursor: pointer; font-weight: bold;">Log in with EVE Online</span>
+                </a>
+            </div>
+            <div id="auth-logged-in" style="display: none;">
+                <span id="militia-clock-icon" style="display: none; cursor: pointer; margin-right: 4px; position: relative;" data-tooltip="Character militia updates once a day after downtime. Click to hide.">🕐</span>
+                <span id="militia-faction-icon" style="display: none;"></span>
+                <img id="character-portrait" src="" alt="" style="display: none;">
+                <span id="character-name" style="color: #e0e0e0;"></span>
+                <a href="#" id="logout-button" style="color: #6ab7ff; text-decoration: none; cursor: pointer;">Logout</a>
+            </div>
+        </div>
+    </header>
+    <script>
+// ponytail: show auth button immediately, before the main (large) script block.
+// Apply auth state right away so login/register buttons render as early as possible.
+(function() {
+  try {
+    var a = JSON.parse(atob("[[.AuthBase64]]"));
+    window.__auth = a;
+    if (a && a.authenticated) {
+      document.getElementById("auth-logged-out").style.display = "none";
+      document.getElementById("auth-logged-in").style.display = "flex";
+      var n = a.characterName || a.character_name || (a.characterID ? "Character " + a.characterID : "");
+      if (n) document.getElementById("character-name").textContent = n;
+      var ob = document.getElementById("logout-button");
+      if (ob) {
+        var u = (typeof window.APP_CONFIG !== 'undefined' && window.APP_CONFIG.apiUrl) ? window.APP_CONFIG.apiUrl : "";
+        ob.href = (u ? u.replace(/\/$/, "") : "") + "/api/auth/logout";
+      }
+    } else {
+      document.getElementById("auth-logged-out").style.display = "block";
+      // Set login href now so clicking works before main script runs.
+      var lb = document.getElementById("eve-login-button");
+      if (lb) {
+        var u = (typeof window.APP_CONFIG !== 'undefined' && window.APP_CONFIG.apiUrl) ? window.APP_CONFIG.apiUrl : "";
+        lb.href = (u ? u.replace(/\/$/, "") : "") + "/api/auth/login";
+      }
+    }
+  } catch(e) {}
+})();
+</script>
+    <script>
+    [[.AppJS]]
+    </script>
+    <div id="jump-clone-stations" class="collapsed">
+        <h2>
+            <span class="toggle-icon">▼</span>
+            <span>Trade hubs</span>
+        </h2>
+        <div class="content">
+            <table id="hubs-jump-clones-table" class="hubs-jump-clones-table">
+                <thead>
+                    <tr>
+                        <th style="width: 1px;"></th>
+                        <th>Hub</th>
+                        <th>Closest jump clone station</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    [[.JumpCloneTableBody]]
+                </tbody>
+            </table>
+            <div id="hubs-jump-clones-error" class="hubs-jump-clones-error" style="display: none;"></div>
+        </div>
+    </div>
+    <div id="location-display">
+        <div id="location-display-location">
+            <span style="color: #888; margin-right: 0.5rem;">Current location:</span>
+            <span id="current-location-text" style="color: #6ab7ff; font-weight: bold;"></span>
+        </div>
+        <div id="location-display-banner">
+            <span id="location-display-banner-text">Please log in to use proximity mode with your current location.</span>
+            <a href="#" id="location-display-login-link" class="proximity-login-link" style="display: none;">Log in</a>
+        </div>
+    </div>
+    <div class="mode-row">
+        <div class="mode-tabs">
+            <label>
+                <input type="radio" name="mode" value="near_trade_hubs" checked>
+                <span>Near trade hubs</span>
+            </label>
+            <label>
+                <input type="radio" name="mode" value="proximity">
+                <span>In proximity</span>
+            </label>
+        </div>
+        <div class="mode-row-footer-links">
+            <a href="/legal.html" class="ccp-legal-link">Legal info</a>
+            [[if and .DonateURL .DonateText]]
+            <span class="footer-link-sep" aria-hidden="true">·</span>
+            <a href="[[.DonateURL]]" class="ccp-legal-link" rel="noopener noreferrer" target="_blank">[[.DonateText]]</a>
+            [[end]]
+        </div>
+    </div>
+    <div id="security-filters">
+        <label>
+            <span>Max attackers:</span>
+            <span class="max-attackers-control">
+                <button class="max-attackers-btn" id="max-attackers-dec" type="button" aria-label="Decrease max attackers">▼</button>
+                <span class="max-attackers-value" id="max-attackers-display">unbound</span>
+                <button class="max-attackers-btn" id="max-attackers-inc" type="button" aria-label="Increase max attackers">▲</button>
+                <button class="max-attackers-btn max-attackers-reset" id="max-attackers-reset" type="button" aria-label="Reset to unbound" title="Reset to unbound">✕</button>
+            </span>
+        </label>
+        <label>
+            <input type="checkbox" id="filter-gatecamps">
+            <span>
+                Hide systems with gatecamps on route
+                <span class="filter-hint-icons" id="filter-gatecamps-hint-icons">
+                    <span class="filter-hint-icon filter-hint-warning" id="filter-gatecamps-warning-icon" role="img" aria-label="Warning icon" title="Route contains gatecamps">⚠</span>
+                    <span class="filter-hint-icon" id="filter-gatecamps-running-icon-wrap">
+                        <span id="filter-gatecamps-running-icon" aria-label="Running pilot icon"></span>
+                    </span>
+                </span>
+            </span>
+        </label>
+        <label>
+            <input type="checkbox" id="filter-nullsec" checked>
+            <span>[[.NullsecFilterLabel]]</span>
+        </label>
+        <label>
+            <input type="checkbox" id="filter-lowsec" checked>
+            <span>[[.LowsecFilterLabel]]</span>
+        </label>
+        <label id="militia-highsec-label" style="display:none">
+            <input type="checkbox" id="militia-highsec" checked>
+            <span>Highsec</span>
+        </label>
+    </div>
+    <script>
+    // ponytail: early delegation so section toggles work before DOMContentLoaded.
+    document.addEventListener("click", function(e) {
+      var t = e.target;
+      // Trade hubs section: click h2 to toggle
+      var h2 = t.closest && t.closest("#jump-clone-stations h2");
+      if (h2) { h2.closest("#jump-clone-stations").classList.toggle("collapsed"); return; }
+      // Thera camps section: click header to toggle
+      var theraHeader = t.closest && t.closest(".thera-camps-header");
+      if (theraHeader) { var c = theraHeader.closest("#thera-camps-container"); if (c) c.classList.toggle("thera-camps-collapsed"); return; }
+    });
+    // Restore saved filter checkbox states before the results table is parsed (CSS :has() filters).
+    // Also inject max attackers CSS :has() rules so rows are hidden before the table renders.
+    (function() {
+      try {
+        var saved = localStorage.getItem('evePvpSearchFilters');
+        if (!saved) return;
+        var state = JSON.parse(saved);
+        var fl = document.getElementById('filter-lowsec');
+        var fn = document.getElementById('filter-nullsec');
+        var fg = document.getElementById('filter-gatecamps');
+        if (fl && state.filterLowsec !== undefined) fl.checked = state.filterLowsec;
+        if (fn && state.filterNullsec !== undefined) fn.checked = state.filterNullsec;
+        if (fg && state.filterGatecamps !== undefined) fg.checked = state.filterGatecamps;
+        if (state.maxAttackers !== undefined) {
+          var display = document.getElementById('max-attackers-display');
+          if (display) display.textContent = state.maxAttackers < 1 ? 'unbound' : String(state.maxAttackers);
+          var limit = parseInt(state.maxAttackers, 10);
+          if (limit >= 1) {
+            var style = document.createElement('style');
+            style.id = 'max-attackers-style';
+            var rules = [];
+            for (var n = limit + 1; n <= 100; n++) {
+              rules.push('tr:has(.killmail-row[data-attacker-count="' + n + '"]){display:none!important}');
+            }
+            style.textContent = rules.join('');
+            document.head.appendChild(style);
+          }
+        }
+        var hubs = Array.isArray(state.hiddenTradeHubs) ? state.hiddenTradeHubs : [];
+        var hiddenSet = {};
+        for (var i = 0; i < hubs.length; i++) hiddenSet[String(hubs[i]).toLowerCase()] = true;
+        document.querySelectorAll('.trade-hub-checkbox').forEach(function(cb) {
+          var t = (cb.getAttribute('data-trade-hub') || '').toLowerCase();
+          if (t && hiddenSet[t]) cb.checked = false;
+        });
+      } catch(e) {}
+    })();
+    </script>
+    [[.InitialTableHTML]]
+</html>

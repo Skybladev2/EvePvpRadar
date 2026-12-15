@@ -1,6 +1,6 @@
 # EvePvPRadar backend — Rust port
 
-This crate is a Rust port of the Go backend in `../backend`. It keeps the same
+This crate is the primary backend. The original Go implementation is kept in `../backend-go` as a backup. It keeps the same
 HTTP surface, data model, SDE inputs, route semantics, killmail filtering,
 HTML rendering, and Prometheus metrics.
 
@@ -20,14 +20,15 @@ HTML rendering, and Prometheus metrics.
 | `src/server.rs` | routes, gzip, ETag/Last-Modified, static files |
 | `src/metrics.rs` | Prometheus text output |
 
-The crate reads the shared data directories from `../backend` by default, so
-the Go and Rust backends use the exact same SDE and static assets. Override
-with `SDE_DIR`, `GENERATED_DIR`, `DATA_DIR`, and `STATIC_DIR`.
+The crate uses its local `sde/`, `generated/`, `static/`, and `data/` directories
+by default. Override with `SDE_DIR`, `GENERATED_DIR`, `DATA_DIR`, and
+`STATIC_DIR` (the Docker image sets all four to `/app/...`). The Go backup uses
+`sde/` and `generated/` symlinks pointing back to this directory.
 
 ## Run
 
 ```bash
-cd rust-backend
+cd backend
 cargo build --release
 USER_AGENT_APP_NAME=EvePvPRadar METRICS_PORT=9090 ./target/release/evepvpradar
 ```

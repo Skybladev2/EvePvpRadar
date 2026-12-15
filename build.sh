@@ -24,6 +24,18 @@ if [ ! -f "$ENV_FILE" ]; then
   exit 1
 fi
 
+BACKEND_IMPL="${BACKEND_IMPL:-rust}"
+case "$BACKEND_IMPL" in
+  rust) BACKEND_DOCKERFILE="Backend.dockerfile" ;;
+  go)   BACKEND_DOCKERFILE="Backend-go.dockerfile" ;;
+  *)
+    echo "ERROR: BACKEND_IMPL must be 'rust' (default) or 'go', got: $BACKEND_IMPL"
+    exit 1
+    ;;
+esac
+export BACKEND_DOCKERFILE
+echo "Backend implementation: $BACKEND_IMPL ($BACKEND_DOCKERFILE)"
+
 echo "Using stand env: $ENV_FILE"
 set -a
 # shellcheck disable=SC1090

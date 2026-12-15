@@ -21,5 +21,9 @@ TODO.md
 clear-registry-images.sh
 generate-env-stands.sh
 
-# Rust build output (Rust backend port)
-rust-backend/target/
+# Rust build output (primary backend)
+backend/target/
+
+# Go backup shares runtime SDE caches with the primary backend
+backend-go/sde
+backend-go/generated

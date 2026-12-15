@@ -43,7 +43,7 @@ services:
     image: ${BACKEND_IMAGE:?BACKEND_IMAGE is required}:${IMAGE_TAG:-latest}
     build:
       context: .
-      dockerfile: Backend.dockerfile
+      dockerfile: ${BACKEND_DOCKERFILE:-Backend.dockerfile}
       args:
         - IMAGE_TAG=${IMAGE_TAG}
     logging:
@@ -60,7 +60,7 @@ services:
     # Hard container cap (VM has 2GB total; grafana/prometheus/nginx take ~350MB)
     mem_limit: 1536m
     environment:
-      # Soft GC target so the heap is reaped well below the container cap; batches to 1GB max
+      # Go backup uses GOMEMLIMIT; the Rust primary ignores it.
       - GOMEMLIMIT=1024MiB
       - PORT=8080
       - METRICS_PORT=${METRICS_PORT}
@@ -79,6 +79,11 @@ services:
       - DONATE_URL=${DONATE_URL:-}
       - DONATE_TEXT=${DONATE_TEXT:-}
       - IMAGE_TAG=${IMAGE_TAG:-}
+      # Rust primary runtime paths (ignored by the Go backup)
+      - SDE_DIR=/app/sde
+      - GENERATED_DIR=/app/generated
+      - DATA_DIR=/app/data
+      - STATIC_DIR=/app/static
 
   prometheus:
     image: ${PROMETHEUS_IMAGE_REPO:-prom/prometheus}@${PROMETHEUS_IMAGE_DIGEST:-sha256:4a61322ac1103a0e3aea2a61ef1718422a48fa046441f299d71e660a3bc71ae9}

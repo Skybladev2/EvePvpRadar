@@ -6,7 +6,7 @@ static assets, and kill corpus.
 ## Corpus
 
 `generate.py` builds `kills.json` from `backend/generated/systems.json` and
-`backend/sde/npcStations.jsonl`:
+`backend/sde/npcStations.jsonl` (the Rust primary backend keeps these):
 
 - lowsec/nullsec kills placed inside 1000 km of real stargates,
 - highsec militia-vs-militia kills placed at real NPC stations,
@@ -23,10 +23,10 @@ python3 benchdata/generate.py
 ## Core benchmarks
 
 ```bash
-cd backend
+cd backend-go
 go test -run '^$' -bench 'Benchmark(Startup|Route|Precalc|Render)' -benchtime=10x -count=1
 
-cd ../rust-backend
+cd ../backend
 cargo build --release --bin evepvpradar-bench
 ./target/release/evepvpradar-bench
 ```
@@ -39,11 +39,11 @@ EVE Scout fetching is disabled so route results are deterministic.
 Start both backends with the same corpus:
 
 ```bash
-cd backend
+cd backend-go
 PORT=18080 METRICS_PORT=19090 KILL_CORPUS=../benchdata/kills.json \
   BENCH_MOCK_NAMES=1 USER_AGENT_APP_NAME=bench go run . 18080
 
-cd ../rust-backend
+cd ../backend
 PORT=18081 METRICS_PORT=19091 KILL_CORPUS=../benchdata/kills.json \
   BENCH_MOCK_NAMES=1 USER_AGENT_APP_NAME=bench ./target/release/evepvpradar
 ```

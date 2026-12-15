@@ -2,7 +2,6 @@ package main
 
 import (
 	"encoding/json"
-	"fmt"
 	"os"
 	"time"
 
@@ -106,12 +105,4 @@ func loadBenchCorpusIntoCache(path string) (int, error) {
 		killmailCache.AddKillmail(kills[i].KillmailID, &kills[i])
 	}
 	return len(kills), nil
-}
-
-func benchCorpusSummary(path string) string {
-	kills, err := loadBenchCorpus(path)
-	if err != nil {
-		return fmt.Sprintf("corpus error: %v", err)
-	}
-	return fmt.Sprintf("corpus: %d killmails from %s", len(kills), path)
 }
