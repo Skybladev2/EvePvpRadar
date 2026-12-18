@@ -78,7 +78,10 @@ impl KillCache {
     pub fn load_corpus(&self, path: &std::path::Path) -> Result<usize, String> {
         let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
         let entries: Vec<CorpusKill> = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-        let now = now_unix();
+        let now = std::env::var("KILL_CORPUS_BASE_UNIX")
+            .ok()
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or_else(now_unix);
         let mut map = self.kills.write().unwrap();
         for e in entries {
             let kill_time = format_kill_time(now - e.kill_offset_seconds);

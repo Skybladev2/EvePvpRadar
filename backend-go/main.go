@@ -92,6 +92,7 @@ var (
 	uedamaScoutLiveStatusOnline  bool
 	uedamaScoutLiveStatusChecked time.Time
 	uedamaScoutProbeStartedAt    time.Time
+	uedamaScoutProbeInFlight     bool
 )
 
 var ErrUnauthorized = errors.New("esi unauthorized")
@@ -192,28 +193,29 @@ func isUedamaScoutLive() bool {
 	if mockData {
 		return false
 	}
-	uedamaScoutLiveStatusMu.Lock()
+
 	now := time.Now()
+	uedamaScoutLiveStatusMu.Lock()
 	if now.Sub(uedamaScoutLiveStatusChecked) < uedamaScoutStreamStatusTTL {
 		online := uedamaScoutLiveStatusOnline
 		uedamaScoutLiveStatusMu.Unlock()
 		return online
 	}
-	probeStartedAt := now
-	uedamaScoutProbeStartedAt = probeStartedAt
-	uedamaScoutLiveStatusMu.Unlock()
-
-	online := probeUedamaScoutLive()
-	probeCompletedAt := time.Now()
-
-	uedamaScoutLiveStatusMu.Lock()
-	// If multiple probes overlap, only the most recently started probe is allowed
-	// to update the cache so slower older probes cannot overwrite newer state.
-	if probeStartedAt.Equal(uedamaScoutProbeStartedAt) {
-		uedamaScoutLiveStatusOnline = online
-		uedamaScoutLiveStatusChecked = probeCompletedAt
-	} else {
-		online = uedamaScoutLiveStatusOnline
+	online := uedamaScoutLiveStatusOnline
+	if !uedamaScoutProbeInFlight {
+		uedamaScoutProbeInFlight = true
+		uedamaScoutLiveStatusMu.Unlock()
+		// Probe in the background so a slow Twitch request never stalls the
+		// page render. The current value is served until the probe finishes.
+		go func() {
+			probed := probeUedamaScoutLive()
+			uedamaScoutLiveStatusMu.Lock()
+			uedamaScoutLiveStatusOnline = probed
+			uedamaScoutLiveStatusChecked = time.Now()
+			uedamaScoutProbeInFlight = false
+			uedamaScoutLiveStatusMu.Unlock()
+		}()
+		return online
 	}
 	uedamaScoutLiveStatusMu.Unlock()
 	return online
@@ -844,7 +846,15 @@ func rebuildReadyTablesHTML() {
 		campKills := getTheraCampKills()
 
 		// Collect attacker character IDs (only those shown in UI: up to 3 kills per system and up to 10 Thera camps)
-		sort.Slice(result, func(i, j int) bool { return result[i].Weight < result[j].Weight })
+		sort.Slice(result, func(i, j int) bool {
+			if result[i].Weight != result[j].Weight {
+				return result[i].Weight < result[j].Weight
+			}
+			if result[i].SystemID != result[j].SystemID {
+				return result[i].SystemID < result[j].SystemID
+			}
+			return result[i].TradeHub < result[j].TradeHub
+		})
 
 		var characterIDs []int
 		for _, system := range result {
@@ -5528,7 +5538,15 @@ func getNearTradeHubsResult() []SystemInRange {
 			Weight:                 weight,
 		})
 	}
-	sort.Slice(result, func(i, j int) bool { return result[i].Weight < result[j].Weight })
+	sort.Slice(result, func(i, j int) bool {
+			if result[i].Weight != result[j].Weight {
+				return result[i].Weight < result[j].Weight
+			}
+			if result[i].SystemID != result[j].SystemID {
+				return result[i].SystemID < result[j].SystemID
+			}
+			return result[i].TradeHub < result[j].TradeHub
+		})
 	return result
 }
 

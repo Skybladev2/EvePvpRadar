@@ -174,7 +174,7 @@ async fn jump_clones_json(State(state): State<Arc<AppState>>) -> Response {
 
 async fn proximity_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let Some(session) = auth::get_session(&state, &headers) else {
-        return (StatusCode::UNAUTHORIZED, "Not authenticated").into_response();
+        return (StatusCode::UNAUTHORIZED, "Not authenticated\n").into_response();
     };
     let (system_id, system_name) = match auth::esi_location(&state, &session) {
         Ok(v) => v,

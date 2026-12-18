@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strconv"
 	"encoding/json"
 	"os"
 	"time"
@@ -40,6 +41,11 @@ func loadBenchCorpus(path string) ([]zkillboardcache.CachedKillmail, error) {
 		return nil, err
 	}
 	now := time.Now()
+	if raw, ok := os.LookupEnv("KILL_CORPUS_BASE_UNIX"); ok {
+		if unix, err := strconv.ParseInt(raw, 10, 64); err == nil {
+			now = time.Unix(unix, 0).UTC()
+		}
+	}
 	out := make([]zkillboardcache.CachedKillmail, 0, len(entries))
 	for _, e := range entries {
 		k := zkillboardcache.CachedKillmail{

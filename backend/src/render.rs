@@ -111,19 +111,17 @@ pub fn build_assets(cfg: &Config) -> RenderAssets {
     }
     militia_icons_style.push_str("</style>\n");
 
-    let login_large = read_static(cfg, "images/eve-sso-login-black-large.png")
-        .map(|_| {
-            std::fs::read(cfg.static_dir.join("images/eve-sso-login-black-large.png"))
-                .map(|d| format!("data:image/png;base64,{}", base64_encode(&d)))
-                .unwrap_or_default()
+    // PNGs are binary, so read the bytes directly. Go's embedLoginImages does
+    // the same; reading them as UTF-8 silently produced empty data URIs.
+    let login_large = std::fs::read(cfg.static_dir.join("images/eve-sso-login-black-large.png"))
+        .map(|d| {
+            // Go renders this value through html/template in a URL attribute, which
+            // escapes '+' as &#43;. Match that so both backends emit identical bytes.
+            format!("data:image/png;base64,{}", base64_encode(&d)).replace('+', "&#43;")
         })
         .unwrap_or_default();
-    let login_small = read_static(cfg, "images/eve-sso-login-black-small.png")
-        .map(|_| {
-            std::fs::read(cfg.static_dir.join("images/eve-sso-login-black-small.png"))
-                .map(|d| format!("data:image/png;base64,{}", base64_encode(&d)))
-                .unwrap_or_default()
-        })
+    let login_small = std::fs::read(cfg.static_dir.join("images/eve-sso-login-black-small.png"))
+        .map(|d| format!("data:image/png;base64,{}", base64_encode(&d)))
         .unwrap_or_default();
     let app_js = read_static(cfg, "app.js").unwrap_or_default();
     let page_styles = read_static(cfg, "styles.css")
@@ -143,6 +141,7 @@ pub fn build_assets(cfg: &Config) -> RenderAssets {
 // --- UedamaScout live status (cached; false in mock mode) ---
 static UEDAMA_LIVE: AtomicBool = AtomicBool::new(false);
 static UEDAMA_CHECKED_AT: Mutex<i64> = Mutex::new(0);
+static UEDAMA_PROBING: AtomicBool = AtomicBool::new(false);
 
 pub fn is_uedama_scout_monitored(name: &str) -> bool {
     matches!(
@@ -162,10 +161,18 @@ pub fn is_uedama_scout_live(world: &World) -> bool {
             return UEDAMA_LIVE.load(Ordering::Acquire);
         }
     }
-    let live = probe_uedama();
-    UEDAMA_LIVE.store(live, Ordering::Release);
-    *UEDAMA_CHECKED_AT.lock().unwrap() = now;
-    live
+    // Never block page rendering on Twitch. The first request after startup or
+    // after the 60s TTL returns the last known value while a single background
+    // probe refreshes it, matching the Go backend's non-blocking behavior.
+    if !UEDAMA_PROBING.swap(true, Ordering::AcqRel) {
+        std::thread::spawn(|| {
+            let live = probe_uedama();
+            UEDAMA_LIVE.store(live, Ordering::Release);
+            *UEDAMA_CHECKED_AT.lock().unwrap() = now_unix();
+            UEDAMA_PROBING.store(false, Ordering::Release);
+        });
+    }
+    UEDAMA_LIVE.load(Ordering::Acquire)
 }
 
 fn probe_uedama() -> bool {

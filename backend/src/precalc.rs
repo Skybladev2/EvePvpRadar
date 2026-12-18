@@ -176,7 +176,13 @@ impl Precalc {
                 ..Default::default()
             });
         }
-        result.sort_by(|a, b| a.weight.partial_cmp(&b.weight).unwrap_or(std::cmp::Ordering::Equal));
+        result.sort_by(|a, b| {
+            a.weight
+                .partial_cmp(&b.weight)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.system_id.cmp(&b.system_id))
+                .then_with(|| a.trade_hub.cmp(&b.trade_hub))
+        });
         result
     }
 

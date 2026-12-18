@@ -46,8 +46,8 @@
         </div>
     </header>
     <script>
-// ponytail: show auth button immediately, before the main (large) script block.
-// Apply auth state right away so login/register buttons render as early as possible.
+
+
 (function() {
   try {
     var a = JSON.parse(atob("[[.AuthBase64]]"));
@@ -64,7 +64,7 @@
       }
     } else {
       document.getElementById("auth-logged-out").style.display = "block";
-      // Set login href now so clicking works before main script runs.
+      
       var lb = document.getElementById("eve-login-button");
       if (lb) {
         var u = (typeof window.APP_CONFIG !== 'undefined' && window.APP_CONFIG.apiUrl) ? window.APP_CONFIG.apiUrl : "";
@@ -163,18 +163,18 @@
         </label>
     </div>
     <script>
-    // ponytail: early delegation so section toggles work before DOMContentLoaded.
+    
     document.addEventListener("click", function(e) {
       var t = e.target;
-      // Trade hubs section: click h2 to toggle
+      
       var h2 = t.closest && t.closest("#jump-clone-stations h2");
       if (h2) { h2.closest("#jump-clone-stations").classList.toggle("collapsed"); return; }
-      // Thera camps section: click header to toggle
+      
       var theraHeader = t.closest && t.closest(".thera-camps-header");
       if (theraHeader) { var c = theraHeader.closest("#thera-camps-container"); if (c) c.classList.toggle("thera-camps-collapsed"); return; }
     });
-    // Restore saved filter checkbox states before the results table is parsed (CSS :has() filters).
-    // Also inject max attackers CSS :has() rules so rows are hidden before the table renders.
+    
+    
     (function() {
       try {
         var saved = localStorage.getItem('evePvpSearchFilters');

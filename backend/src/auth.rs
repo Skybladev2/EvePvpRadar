@@ -408,7 +408,7 @@ pub async fn militia(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
 
 pub async fn location(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let Some(session) = get_session(&state, &headers) else {
-        return (StatusCode::UNAUTHORIZED, "Not authenticated").into_response();
+        return (StatusCode::UNAUTHORIZED, "Not authenticated\n").into_response();
     };
     match esi_location(&state, &session) {
         Ok((sid, name)) => Json(json!({ "systemID": sid, "systemName": name })).into_response(),
@@ -455,7 +455,7 @@ pub async fn waypoint(
     body: String,
 ) -> Response {
     let Some(session) = get_session(&state, &headers) else {
-        return (StatusCode::UNAUTHORIZED, "Not authenticated").into_response();
+        return (StatusCode::UNAUTHORIZED, "Not authenticated\n").into_response();
     };
     let Ok(req): Result<WaypointBody, _> = serde_json::from_str(&body) else {
         return (StatusCode::BAD_REQUEST, "Invalid request body").into_response();
