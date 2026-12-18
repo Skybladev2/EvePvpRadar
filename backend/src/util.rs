@@ -20,6 +20,15 @@ pub fn now_unix() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
+/// Frozen clock used by the offline corpus so Go and Rust render the same
+/// dynamic fields for byte-for-byte comparisons.
+pub fn corpus_now_unix() -> i64 {
+    std::env::var("KILL_CORPUS_BASE_UNIX")
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or_else(now_unix)
+}
+
 pub fn now_millis() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

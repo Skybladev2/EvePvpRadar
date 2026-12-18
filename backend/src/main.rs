@@ -93,6 +93,9 @@ fn main() {
     if cfg.mock_data || cfg.corpus_path.is_some() {
         let kills = cache.get_recent_kills();
         precalc.rebuild(&world, &route, &proximity, &kills);
+        // Corpus/mock data was loaded after the initial ready build; mark the
+        // server-rendered tables stale so the background worker rebuilds them.
+        state.invalidate_index_cache();
         cache.mark_warmup_complete();
     } else {
         // After the R2Z2 backfill merges the past hour, rebuild once.

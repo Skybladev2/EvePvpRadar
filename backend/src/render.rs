@@ -594,7 +594,7 @@ pub struct RenderCtx<'a> {
 
 fn time_ago_text(kill_time: &str) -> String {
     let Some(t) = parse_kill_time(kill_time) else { return "Error: Invalid killmail time".to_string() };
-    let elapsed = now_unix() - t;
+    let elapsed = crate::util::corpus_now_unix() - t;
     let days = elapsed / 86400;
     let hours = (elapsed % 86400) / 3600;
     let minutes = (elapsed % 3600) / 60;

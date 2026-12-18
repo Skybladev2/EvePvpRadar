@@ -68,7 +68,7 @@ impl Precalc {
 
     pub fn get_systems_with_precalculated_kills(&self, world: &World) -> HashMap<i32, Vec<CachedKillmail>> {
         let data = self.data.read().unwrap();
-        let now = crate::util::now_unix();
+        let now = crate::util::corpus_now_unix();
         let one_hour_ago = now - RETENTION_SECS;
         let mut result: HashMap<i32, Vec<CachedKillmail>> = HashMap::new();
         for (system_id, kills) in &data.systems_with_kills {
@@ -120,7 +120,7 @@ impl Precalc {
 
     pub fn get_near_trade_hubs_result(&self, _world: &World, route: &RouteFinder) -> Vec<SystemInRange> {
         let data = self.data.read().unwrap();
-        let now = crate::util::now_unix();
+        let now = crate::util::corpus_now_unix();
         let one_hour_ago = now - RETENTION_SECS;
         let mut result = Vec::new();
         for precalc in data.near_trade_hubs_mode.values() {
@@ -327,7 +327,7 @@ fn apply_killmail_to_data(
     let Some((cached, is_highsec)) = build_cached_killmail(world, killmail) else {
         return;
     };
-    let now = crate::util::now_unix();
+    let now = crate::util::corpus_now_unix();
     prune_data(data, now - RETENTION_SECS, now);
     data.calculated_killmails.insert(killmail_id, now);
     if is_highsec {
@@ -422,7 +422,7 @@ fn precalculate_near_trade_hubs(
     }
     let mut sorted_kills = kills;
     sorted_kills.sort_by_key(|k| -parse_kill_time(&k.killmail_time).unwrap_or(0));
-    let now = crate::util::now_unix();
+    let now = crate::util::corpus_now_unix();
     if let Some(c) = closest_primary {
         let key = format!("{target_system_id}|{}", c.name);
         data.near_trade_hubs_mode.insert(
@@ -523,7 +523,7 @@ pub fn merge_highsec_kills(
     cache: &ProximityCache,
 ) {
     let data = precalc.data.read().unwrap();
-    let now = crate::util::now_unix();
+    let now = crate::util::corpus_now_unix();
     let one_hour_ago = now - RETENTION_SECS;
     let mut index: HashMap<i32, usize> = result.iter().enumerate().map(|(i, s)| (s.system_id, i)).collect();
     for (system_id, kills) in &data.highsec_station_kills {

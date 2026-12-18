@@ -184,6 +184,18 @@ func embedLoginImages() {
 	})
 }
 
+
+// benchNow returns a frozen clock in corpus mode so Go and Rust render the
+// same dynamic fields for byte-for-byte comparisons.
+func benchNow() time.Time {
+	if raw := os.Getenv("KILL_CORPUS_BASE_UNIX"); raw != "" {
+		if unix, err := strconv.ParseInt(raw, 10, 64); err == nil {
+			return time.Unix(unix, 0).UTC()
+		}
+	}
+	return time.Now()
+}
+
 func isUedamaScoutMonitoredSystem(systemName string) bool {
 	_, ok := uedamaScoutMonitoredSystems[strings.ToLower(strings.TrimSpace(systemName))]
 	return ok
@@ -3579,7 +3591,7 @@ func precalculateNearTradeHubsModeForSystem(data *PrecalculatedData, targetSyste
 			return timeI.After(timeJ)
 		})
 
-		now := time.Now()
+		now := benchNow()
 
 		if closestPrimary != nil {
 			key := fmt.Sprintf("%d|%s", targetSystemID, closestPrimary.hub.Name)
@@ -5475,9 +5487,9 @@ func renderJumpCloneTableHTML() string {
 func getNearTradeHubsResult() []SystemInRange {
 	readFn := precalculatedData.Read()
 	data := readFn()
-	oneHourAgo := time.Now().Add(-1 * time.Hour)
+	now := benchNow()
+	oneHourAgo := now.Add(-1 * time.Hour)
 	var result []SystemInRange
-	now := time.Now()
 	for _, precalc := range data.nearTradeHubsMode {
 		// Exclude W-space (J-space) from main table - not reachable via stargates
 		if precalc.SystemID >= 31000000 && precalc.SystemID <= 31999999 {
@@ -6338,7 +6350,7 @@ func renderKillmailHTML(
 		return
 	}
 
-	elapsed := time.Since(killTime)
+	elapsed := benchNow().Sub(killTime)
 	days := int(elapsed.Hours() / 24)
 	hours := int(elapsed.Hours()) % 24
 	minutes := int(elapsed.Minutes()) % 60
