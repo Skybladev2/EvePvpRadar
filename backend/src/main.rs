@@ -55,6 +55,16 @@ fn main() {
     }
     let state = AppState::new(cfg.clone(), world.clone(), route.clone(), precalc.clone(), proximity.clone(), cache.clone());
     {
+        // Build the server-rendered tables off the request path, matching Go's
+        // background "ready tables" rebuild. Requests serve the latest snapshot
+        // immediately and never wait for ESI name lookups.
+        let state = state.clone();
+        std::thread::spawn(move || loop {
+            state.rebuild_ready_if_dirty();
+            std::thread::sleep(Duration::from_millis(250));
+        });
+    }
+    {
         let weak = Arc::downgrade(&state);
         let world = world.clone();
         std::thread::spawn(move || {

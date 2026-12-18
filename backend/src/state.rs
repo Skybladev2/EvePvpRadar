@@ -187,7 +187,6 @@ impl AppState {
     }
 
     pub fn near_html_for(&self, faction: &str) -> String {
-        self.rebuild_ready_if_dirty();
         let by = self.ready.near_by_faction.read().unwrap();
         by.get(faction)
             .filter(|s| !s.is_empty())
@@ -197,7 +196,6 @@ impl AppState {
     }
 
     pub fn initial_index_parts(&self, faction: &str) -> (String, String) {
-        self.rebuild_ready_if_dirty();
         let camps = self.ready.thera_camps.read().unwrap().clone();
         let near = self.near_html_for(faction);
         let mut initial = camps;
