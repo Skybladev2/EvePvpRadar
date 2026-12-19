@@ -6,9 +6,61 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const R2Z2_BASE: &str = "https://r2z2.zkillboard.com/ephemeral";
+
+
+/// Shared pacing for every R2Z2 request in this process. zKillboard allows
+/// 15 req/s per IP across all workers, so both the backfill and live threads
+/// take turns through this limiter.
+struct R2Z2Limiter {
+    interval: Duration,
+    next_allowed: Mutex<Instant>,
+    blocked_until: Mutex<Option<Instant>>,
+}
+
+impl R2Z2Limiter {
+    fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            next_allowed: Mutex::new(Instant::now()),
+            blocked_until: Mutex::new(None),
+        }
+    }
+
+    fn wait_blocked(&self) {
+        loop {
+            let until = *self.blocked_until.lock().unwrap();
+            match until {
+                Some(t) if t > Instant::now() => std::thread::sleep(t - Instant::now()),
+                _ => return,
+            }
+        }
+    }
+
+    fn acquire(&self) {
+        self.wait_blocked();
+        let wait = {
+            let mut next = self.next_allowed.lock().unwrap();
+            let now = Instant::now();
+            let at = (*next).max(now);
+            *next = at + self.interval;
+            at.saturating_duration_since(now)
+        };
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
+        }
+    }
+
+    fn pause(&self, d: Duration) {
+        let until = Instant::now() + d;
+        let mut blocked = self.blocked_until.lock().unwrap();
+        if blocked.map_or(true, |t| until > t) {
+            *blocked = Some(until);
+        }
+    }
+}
 
 pub struct KillCache {
     kills: RwLock<HashMap<i32, CachedKillmail>>,
@@ -150,7 +202,7 @@ impl KillCache {
         let mut degraded = false;
         let sequence = loop {
             let url = format!("{R2Z2_BASE}/sequence.json");
-            let mut retry = Duration::from_secs(30);
+            let mut retry = Duration::from_secs(60);
             match client
                 .get(&url)
                 .header("User-Agent", &self.user_agent)
@@ -162,12 +214,7 @@ impl KillCache {
                     Err(e) => eprintln!("sequence.json parse failed: {e}"),
                 },
                 Ok(r) => {
-                    if let Some(secs) = r
-                        .headers()
-                        .get("retry-after")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|v| v.trim().parse::<u64>().ok())
-                    {
+                    if let Some(secs) = retry_after_secs(r.headers()) {
                         retry = Duration::from_secs(secs.clamp(1, 3600));
                     }
                     eprintln!("sequence.json returned HTTP {} (retrying in {}s)", r.status(), retry.as_secs());
@@ -183,8 +230,12 @@ impl KillCache {
             }
             std::thread::sleep(retry);
         };
-        let sleep_between = env_ms("R2Z2_SLEEP_BETWEEN_MS", 100);
-        let sleep_on_404 = env_ms("R2Z2_SLEEP_ON_404_MS", 6000);
+        // zKillboard allows 15 req/s per IP for all workers and endpoints, and
+        // says not to treat that as a budget. Two deployments share one IP, so
+        // pace this process at ~2.9 req/s and share it between both threads.
+        let sleep_between = env_ms("R2Z2_SLEEP_BETWEEN_MS", 350).max(Duration::from_millis(250));
+        let sleep_on_404 = env_ms("R2Z2_SLEEP_ON_404_MS", 6000).max(Duration::from_secs(6));
+        let limiter = Arc::new(R2Z2Limiter::new(sleep_between));
         let max_backfill = std::env::var("MAX_BACKFILL_KILLMAILS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -194,18 +245,20 @@ impl KillCache {
         {
             let this = Arc::clone(&self);
             let client = client.clone();
+            let limiter = Arc::clone(&limiter);
             std::thread::spawn(move || {
                 let cutoff = now_unix() - 3600;
                 let mut buffer = HashMap::new();
                 let mut seq = sequence - 1;
                 let mut iterations = 0;
+                let mut error_backoff = Duration::from_secs(10);
                 while seq > 0 && iterations < max_backfill as i64 {
                     iterations += 1;
-                    let (km, status) = this.fetch_one(&client, seq);
-                    std::thread::sleep(sleep_between);
+                    limiter.acquire();
+                    let (km, status, retry_after) = this.fetch_one(&client, seq);
                     match status {
-                        404 => break,
                         200 => {
+                            error_backoff = Duration::from_secs(10);
                             if let Some(km) = km {
                                 if let Some(t) = parse_kill_time(&km.killmail_time) {
                                     if t >= cutoff && !is_jspace(km.solar_system_id) {
@@ -213,10 +266,23 @@ impl KillCache {
                                     }
                                 }
                             }
+                            seq -= 1;
                         }
-                        _ => {}
+                        404 => break,
+                        429 => {
+                            let wait = Duration::from_secs(retry_after.unwrap_or(120));
+                            eprintln!("R2Z2 backfill rate limited; pausing {}s", wait.as_secs());
+                            limiter.pause(wait);
+                            // Don't hold the site in not-ready while the IP is
+                            // blocked; the live loop resumes after the pause.
+                            this.mark_warmup_complete();
+                            break;
+                        }
+                        _ => {
+                            std::thread::sleep(error_backoff);
+                            error_backoff = (error_backoff * 2).min(Duration::from_secs(60));
+                        }
                     }
-                    seq -= 1;
                 }
                 if !buffer.is_empty() {
                     let mut data = this.kills.write().unwrap();
@@ -229,8 +295,11 @@ impl KillCache {
         }
 
         let mut seq = sequence;
+        let mut consecutive_404 = 0u32;
+        let mut error_backoff = Duration::from_secs(10);
         loop {
-            let (km, status) = self.fetch_one(&client, seq);
+            limiter.acquire();
+            let (km, status, retry_after) = self.fetch_one(&client, seq);
             match status {
                 404 => {
                     if self.stream_has_new_kills.swap(false, Ordering::AcqRel) {
@@ -238,14 +307,18 @@ impl KillCache {
                             cb();
                         }
                     }
-                    std::thread::sleep(sleep_on_404);
+                    consecutive_404 = consecutive_404.saturating_add(1);
+                    let factor = 1u32 << (consecutive_404 - 1).min(4);
+                    let wait = sleep_on_404.saturating_mul(factor).min(Duration::from_secs(60));
+                    std::thread::sleep(wait);
                     continue;
                 }
                 200 => {
+                    consecutive_404 = 0;
+                    error_backoff = Duration::from_secs(10);
                     if let Some(km) = km {
                         if is_jspace(km.solar_system_id) {
                             seq += 1;
-                            std::thread::sleep(sleep_between);
                             continue;
                         }
                         self.stream_has_new_kills.store(true, Ordering::Release);
@@ -256,19 +329,25 @@ impl KillCache {
                         }
                     }
                     seq += 1;
-                    std::thread::sleep(sleep_between);
                 }
                 429 => {
-                    std::thread::sleep(Duration::from_secs(60));
+                    let wait = Duration::from_secs(retry_after.unwrap_or(120));
+                    eprintln!("R2Z2 live feed rate limited; pausing {}s", wait.as_secs());
+                    limiter.pause(wait);
                 }
                 _ => {
-                    std::thread::sleep(Duration::from_secs(10));
+                    std::thread::sleep(error_backoff);
+                    error_backoff = (error_backoff * 2).min(Duration::from_secs(60));
                 }
             }
         }
     }
 
-    fn fetch_one(&self, client: &reqwest::blocking::Client, seq: i64) -> (Option<CachedKillmail>, u16) {
+    fn fetch_one(
+        &self,
+        client: &reqwest::blocking::Client,
+        seq: i64,
+    ) -> (Option<CachedKillmail>, u16, Option<u64>) {
         let url = format!("{R2Z2_BASE}/{seq}.json");
         let resp = match client
             .get(&url)
@@ -277,13 +356,14 @@ impl KillCache {
             .send()
         {
             Ok(r) => r,
-            Err(_) => return (None, 0),
+            Err(_) => return (None, 0, None),
         };
         let code = resp.status().as_u16();
         if code != 200 {
-            return (None, code);
+            let retry = if code == 429 { retry_after_secs(resp.headers()) } else { None };
+            return (None, code, retry);
         }
-        let Ok(v) = resp.json::<serde_json::Value>() else { return (None, code) };
+        let Ok(v) = resp.json::<serde_json::Value>() else { return (None, code, None) };
         let esi = v.get("esi").cloned().unwrap_or(serde_json::Value::Null);
         let killmail_id = v
             .get("killmail_id")
@@ -313,8 +393,16 @@ impl KillCache {
                 ..Default::default()
             }),
             code,
+            None,
         )
     }
+}
+
+fn retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
 }
 
 fn is_jspace(system_id: i32) -> bool {
@@ -359,4 +447,36 @@ pub struct CorpusKill {
     pub npc_only: bool,
     #[serde(default)]
     pub zkb_npc: bool,
+}
+
+#[cfg(test)]
+mod rate_limit_tests {
+    use super::*;
+
+    #[test]
+    fn retry_after_is_parsed() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("retry-after", "120".parse().unwrap());
+        assert_eq!(retry_after_secs(&headers), Some(120));
+        assert_eq!(retry_after_secs(&reqwest::header::HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn limiter_spaces_requests() {
+        let limiter = R2Z2Limiter::new(Duration::from_millis(80));
+        let start = Instant::now();
+        limiter.acquire();
+        limiter.acquire();
+        limiter.acquire();
+        assert!(start.elapsed() >= Duration::from_millis(160));
+    }
+
+    #[test]
+    fn pause_blocks_subsequent_requests() {
+        let limiter = R2Z2Limiter::new(Duration::from_millis(10));
+        let start = Instant::now();
+        limiter.pause(Duration::from_millis(120));
+        limiter.acquire();
+        assert!(start.elapsed() >= Duration::from_millis(110));
+    }
 }

@@ -11,7 +11,7 @@ HTML rendering, and Prometheus metrics.
 | `src/config.rs` | `.env` loading and environment config |
 | `src/sde.rs` | `sde.go` (SDE index, downloads, JSONL parsing) |
 | `src/route.rs` | `routefinder/routefinder.go` (BFS, Thera wormholes, fingerprints) |
-| `src/cache.rs` | `zkillboard-cache/` (R2Z2 stream, one-hour retention) |
+| `src/cache.rs` | `zkillboard-cache/` (R2Z2 stream, shared rate limiting, one-hour retention) |
 | `src/insurgency.rs` | `insurgency.go` (lawless systems) |
 | `src/precalc.rs` | killmail validation, precalculation, retention pruning |
 | `src/proximity.rs` | proximity route batching and LRU cache |
