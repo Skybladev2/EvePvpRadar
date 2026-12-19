@@ -189,17 +189,6 @@
         if (state.maxAttackers !== undefined) {
           var display = document.getElementById('max-attackers-display');
           if (display) display.textContent = state.maxAttackers < 1 ? 'unbound' : String(state.maxAttackers);
-          var limit = parseInt(state.maxAttackers, 10);
-          if (limit >= 1) {
-            var style = document.createElement('style');
-            style.id = 'max-attackers-style';
-            var rules = [];
-            for (var n = limit + 1; n <= 100; n++) {
-              rules.push('tr:has(.killmail-row[data-attacker-count="' + n + '"]){display:none!important}');
-            }
-            style.textContent = rules.join('');
-            document.head.appendChild(style);
-          }
         }
         var hubs = Array.isArray(state.hiddenTradeHubs) ? state.hiddenTradeHubs : [];
         var hiddenSet = {};
@@ -212,4 +201,9 @@
     })();
     </script>
     [[.InitialTableHTML]]
+    <script>
+      // Apply restored filters as soon as the server-rendered table exists, before
+      // the first paint. This keeps filtering immediate during initial page load.
+      if (typeof restoreFilterState === 'function') restoreFilterState();
+    </script>
 </html>

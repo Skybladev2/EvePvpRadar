@@ -301,25 +301,10 @@ pub fn get_hubs_closest_jump_clones_data(world: &World, route: &RouteFinder) -> 
     result
 }
 
-pub fn render_trade_hub_filter_css(world: &World, route: &RouteFinder) -> String {
-    let rows = get_hubs_closest_jump_clones_data(world, route);
-    if rows.is_empty() {
-        return String::new();
-    }
-    let mut b = String::from("<style>");
-    for row in rows {
-        let hub = html_escape(&row.hub_name.to_lowercase());
-        if hub.is_empty() {
-            continue;
-        }
-        b.push_str("body:has(.trade-hub-checkbox[data-trade-hub=\"");
-        b.push_str(&hub);
-        b.push_str("\"]:not(:checked)) tr[data-trade-hub-row=\"");
-        b.push_str(&hub);
-        b.push_str("\"]{display:none!important;}");
-    }
-    b.push_str("</style>");
-    b
+pub fn render_trade_hub_filter_css(_world: &World, _route: &RouteFinder) -> String {
+    // Trade hub filtering now uses cached row metadata and the row class in app.js.
+    // Keeping this hook avoids template churn while removing body-wide :has() rules.
+    String::new()
 }
 
 pub fn render_jump_clone_table_html(world: &World, route: &RouteFinder) -> String {

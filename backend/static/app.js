@@ -1006,9 +1006,10 @@ async function fetchNearTradeHubs() {
     // Apply security status classes and filters
     applySecurityStatusClasses();
     
-    // Initialize sorting
+    // New table content starts in its server-rendered order.
+    activeSortColumn = -1;
     initializeSorting();
-    
+
     applySecurityFilters();
     
     // Bind waypoint buttons and update visibility based on auth status
@@ -1127,9 +1128,10 @@ async function fetchProximity() {
     // Apply security status classes and filters
     applySecurityStatusClasses();
     
-    // Initialize sorting
+    // New table content starts in its server-rendered order.
+    activeSortColumn = -1;
     initializeSorting();
-    
+
     applySecurityFilters();
     
     // Bind waypoint buttons and update visibility based on auth status
@@ -1319,6 +1321,10 @@ let hiddenTradeHubs = new Set();
 
 /** Max attackers limit. -1 means unbound (no filtering). 1-100 means hide rows with attacker count > this value. */
 let maxAttackersLimit = -1;
+
+/** Active table sort, used to keep visible rows ordered after filter changes. */
+let activeSortColumn = -1;
+let activeSortAscending = true;
 
 const filterStateKey = 'evePvpSearchFilters';
 function saveFilterState() {
@@ -1705,28 +1711,64 @@ function applyMilitiaFilter() {
   }
 }
 
-// Apply security filters based on checkbox states
-// Lowsec, nullsec/lawless, trade hub, and gatecamp row visibility is handled by CSS :has() rules.
-// Inject/update a <style> block with :has() CSS rules for attacker counts > limit.
-// CSS rules handle the actual row hiding (same approach as lowsec/nullsec/lawless/trade hub filters).
-function updateMaxAttackersStyle(limit) {
-  let style = document.getElementById("max-attackers-style");
-  if (!style) {
-    style = document.createElement("style");
-    style.id = "max-attackers-style";
-    document.head.appendChild(style);
+// Cached per-row filter metadata. Rows are immutable once rendered, so the nested
+// DOM is inspected once instead of on every filter or sort interaction.
+const rowFilterMetaCache = new WeakMap();
+
+function getRowFilterMeta(row) {
+  let meta = rowFilterMetaCache.get(row);
+  if (meta) return meta;
+
+  let killmailRows = 0;
+  let nonHighsecKillmailRows = 0;
+  let maxAttackers = 0;
+  const killmailNodes = row.querySelectorAll(".killmail-row");
+  for (let i = 0; i < killmailNodes.length; i++) {
+    const km = killmailNodes[i];
+    killmailRows++;
+    if (km.getAttribute("data-source") !== "highsec-station") nonHighsecKillmailRows++;
+    const n = parseInt(km.getAttribute("data-attacker-count") || "0", 10);
+    if (n > maxAttackers) maxAttackers = n;
   }
-  if (limit < 1) {
-    style.textContent = "";
-    return;
+
+  const pilotIds = new Set();
+  const pilotLinks = row.querySelectorAll("a.pilot-link[data-character-id]");
+  for (let i = 0; i < pilotLinks.length; i++) {
+    pilotIds.add(pilotLinks[i].getAttribute("data-character-id"));
   }
-  const rules = [];
-  for (let n = limit + 1; n <= 100; n++) {
-    rules.push('tr:has(.killmail-row[data-attacker-count="' + n + '"]){display:none!important}');
+
+  let hasDistanceGatecamp = false;
+  for (let i = 0; i < row.cells.length; i++) {
+    const cell = row.cells[i];
+    if (cell.querySelector(".distance-value")) {
+      hasDistanceGatecamp = !!cell.querySelector(".route-warning-sign");
+      break;
+    }
   }
-  style.textContent = rules.join("");
+
+  meta = {
+    sec: row.getAttribute("data-sec") || "",
+    hub: (row.getAttribute("data-trade-hub-row") || "").trim().toLowerCase(),
+    hasWarning: !!row.querySelector(".route-warning-sign"),
+    hasDistanceGatecamp: hasDistanceGatecamp,
+    highsecOnly: killmailRows > 0 && nonHighsecKillmailRows === 0,
+    maxAttackers: maxAttackers,
+    pilotIds: pilotIds,
+    hidden: false
+  };
+  rowFilterMetaCache.set(row, meta);
+  return meta;
 }
 
+// Legacy helper kept for callers restoring saved state. Max-attacker filtering now
+// uses cached row metadata instead of injecting up to 100 :has() CSS rules.
+function updateMaxAttackersStyle(limit) {
+  const style = document.getElementById("max-attackers-style");
+  if (style) style.remove();
+}
+
+// Apply all row filters in one pass over the system rows. The row class is the only
+// visibility mutation; CSS :has() scans and repeated nested queries are avoided.
 function applySecurityFilters() {
   applyMilitiaFilter();
 
@@ -1741,46 +1783,15 @@ function applySecurityFilters() {
   const mode = checkedMode ? checkedMode.value : null;
   const hasHiddenHubs = mode === "near_trade_hubs" && hiddenTradeHubs.size > 0;
 
+  const highsecCheckbox = document.getElementById("militia-highsec");
+  const hideHighsec = !!(highsecCheckbox && !highsecCheckbox.checked);
+  if (document.body) document.body.classList.toggle("hide-highsec", hideHighsec);
+
   const resultTable = document.getElementById("result");
   if (!resultTable) {
     updateGatecampFilterHintIconsVisibility(false);
     saveFilterState();
     return;
-  }
-
-  // Query system rows once; filter/count in JS instead of repeated querySelectorAll.
-  // Use :scope > tbody > tr so nested attacker-table rows inside the Notes cell are
-  // never treated as system rows (otherwise pilot filtering would hide other pilots).
-  const allRows = resultTable.querySelectorAll(":scope > tbody > tr");
-  let hiddenByLowsec = 0;
-  let hiddenByNullsec = 0;
-  let hiddenByTradeHub = 0;
-  let hiddenByHighsec = 0;
-
-  // Count rows hidden by CSS (lowsec, nullsec/lawless, trade hubs) for the indicator. data-sec already
-  // includes lawless escalation (lawless lowsec -> nullsec, lawless highsec -> lowsec).
-  if (!showLowsec || !showNullsec || hasHiddenHubs) {
-    for (let i = 0; i < allRows.length; i++) {
-      const row = allRows[i];
-      if (!showLowsec && row.getAttribute("data-sec") === "lowsec") hiddenByLowsec++;
-      if (!showNullsec && row.getAttribute("data-sec") === "nullsec") hiddenByNullsec++;
-      if (hasHiddenHubs) {
-        const hubName = (row.getAttribute("data-trade-hub-row") || "").trim().toLowerCase();
-        if (hubName && hiddenTradeHubs.has(hubName)) hiddenByTradeHub++;
-      }
-    }
-  }
-
-  // Count system rows hidden by CSS highsec rule (only-highsec-kill rows)
-  const highsecCheckbox = document.getElementById("militia-highsec");
-  if (highsecCheckbox && !highsecCheckbox.checked) {
-    for (let i = 0; i < allRows.length; i++) {
-      const row = allRows[i];
-      if (row.querySelectorAll('.killmail-row[data-source="highsec-station"]').length > 0 &&
-          row.querySelectorAll('.killmail-row:not([data-source="highsec-station"])').length === 0) {
-        hiddenByHighsec++;
-      }
-    }
   }
 
   if (mode === "near_trade_hubs") {
@@ -1792,67 +1803,75 @@ function applySecurityFilters() {
     });
   }
 
-  // Count rows hidden by CSS max attackers rule for the indicator.
+  const allRows = resultTable.querySelectorAll(":scope > tbody > tr");
+  let hiddenByLowsec = 0;
+  let hiddenByNullsec = 0;
+  let hiddenByTradeHub = 0;
+  let hiddenByHighsec = 0;
   let hiddenByMaxAttackers = 0;
-  if (maxAttackersLimit > 0) {
-    for (let i = 0; i < allRows.length; i++) {
-      const row = allRows[i];
-      const kmRows = row.querySelectorAll(".killmail-row[data-attacker-count]");
-      for (let k = 0; k < kmRows.length; k++) {
-        if (parseInt(kmRows[k].getAttribute("data-attacker-count") || "0", 10) > maxAttackersLimit) {
-          hiddenByMaxAttackers++;
-          break;
-        }
-      }
-    }
-  }
-
   let hiddenByPilot = 0;
   let hiddenByGatecamps = 0;
   let gatecampHidSelectedPilotRows = false;
   const hiddenSystemsForSelectedPilots = new Set();
+  const hasPilotFilter = pilotOnlyCharacterIds.size > 0;
+  let visibleBefore = 0;
+  let visibleAfter = 0;
 
-  // Count gatecamp-hidden rows (CSS hides them; count for indicator + pilot hints)
-  if (hideGatecamps) {
-    for (let i = 0; i < allRows.length; i++) {
-      const row = allRows[i];
-      const cells = row.querySelectorAll("td");
-      for (let j = 0; j < cells.length; j++) {
-        if (cells[j].querySelector(".distance-value")) {
-          if (cells[j].querySelector(".route-warning-sign")) {
-            hiddenByGatecamps++;
-            if (pilotOnlyCharacterIds.size > 0) {
-              for (const cid of pilotOnlyCharacterIds) {
-                if (row.querySelector(`a.pilot-link[data-character-id='${cid}']`)) {
-                  gatecampHidSelectedPilotRows = true;
-                  const systemName = getRowSystemDisplayName(row);
-                  if (systemName) hiddenSystemsForSelectedPilots.add(systemName);
-                  break;
-                }
-              }
-            }
-          }
-          break;
+  for (let i = 0; i < allRows.length; i++) {
+    const row = allRows[i];
+    const meta = getRowFilterMeta(row);
+    if (!meta.hidden) visibleBefore++;
+    let hide = false;
+
+    if (!showLowsec && meta.sec === "lowsec") {
+      hiddenByLowsec++;
+      hide = true;
+    }
+    if (!showNullsec && meta.sec === "nullsec") {
+      hiddenByNullsec++;
+      hide = true;
+    }
+    if (hasHiddenHubs && meta.hub && hiddenTradeHubs.has(meta.hub)) {
+      hiddenByTradeHub++;
+      hide = true;
+    }
+    if (hideHighsec && meta.highsecOnly) {
+      hiddenByHighsec++;
+      hide = true;
+    }
+    if (maxAttackersLimit > 0 && meta.maxAttackers > maxAttackersLimit) {
+      hiddenByMaxAttackers++;
+      hide = true;
+    }
+
+    let pilotMatch = false;
+    if (hasPilotFilter) {
+      for (const cid of pilotOnlyCharacterIds) {
+        if (meta.pilotIds.has(cid)) { pilotMatch = true; break; }
+      }
+      if (!pilotMatch) {
+        hiddenByPilot++;
+        hide = true;
+      }
+    }
+
+    if (hideGatecamps && meta.hasWarning) {
+      hide = true;
+      if (meta.hasDistanceGatecamp) {
+        hiddenByGatecamps++;
+        if (pilotMatch) {
+          gatecampHidSelectedPilotRows = true;
+          const systemName = getRowSystemDisplayName(row);
+          if (systemName) hiddenSystemsForSelectedPilots.add(systemName);
         }
       }
     }
-  }
 
-  if (pilotOnlyCharacterIds.size > 0) {
-    for (let i = 0; i < allRows.length; i++) {
-      const row = allRows[i];
-      let shouldHide = false;
-      let anyMatch = false;
-      for (const cid of pilotOnlyCharacterIds) {
-        if (row.querySelector(`a.pilot-link[data-character-id='${cid}']`)) { anyMatch = true; break; }
-      }
-      if (!anyMatch) { hiddenByPilot++; shouldHide = true; }
-      row.classList.toggle("filtered-out", shouldHide);
+    if (meta.hidden !== hide) {
+      row.classList.toggle("filtered-out", hide);
+      meta.hidden = hide;
     }
-  } else {
-    for (let i = 0; i < allRows.length; i++) {
-      allRows[i].classList.remove("filtered-out");
-    }
+    if (!hide) visibleAfter++;
   }
 
   updateFilterIndicator({
@@ -1865,8 +1884,16 @@ function applySecurityFilters() {
     maxAttackers: hiddenByMaxAttackers
   });
 
-  const showGatecampHints = hideGatecamps && pilotOnlyCharacterIds.size > 0 && gatecampHidSelectedPilotRows;
+  const showGatecampHints = hideGatecamps && hasPilotFilter && gatecampHidSelectedPilotRows;
   updateGatecampFilterHintIconsVisibility(showGatecampHints, Array.from(hiddenSystemsForSelectedPilots));
+
+  // Keep the visible subset in the active sort order. Hidden rows are left in place
+  // because they do not participate in layout; moving only visible rows avoids
+  // reflowing the entire table on every filter change.
+  if (activeSortColumn >= 0 && visibleAfter > visibleBefore) {
+    reorderVisibleRows(activeSortColumn, activeSortAscending);
+  }
+
   saveFilterState();
 }
 
@@ -1932,29 +1959,54 @@ function sortTable(columnIndex, header) {
   // Add sort class to current header
   header.classList.add(isAscending ? "sort-asc" : "sort-desc");
   
-  // Sort rows (direct children only — avoid nested attacker-table rows)
-  const rows = Array.from(tbody.children);
-  rows.sort((a, b) => {
-    const aCell = a.cells[columnIndex];
-    const bCell = b.cells[columnIndex];
-    if (!aCell || !bCell) return 0;
-    const aValue = getCellValue(aCell, columnIndex);
-    const bValue = getCellValue(bCell, columnIndex);
-    if (typeof aValue === "number" && typeof bValue === "number") {
-      return isAscending ? aValue - bValue : bValue - aValue;
+  activeSortColumn = columnIndex;
+  activeSortAscending = isAscending;
+  reorderVisibleRows(columnIndex, isAscending);
+}
+
+// Reorder only rows that are currently visible. Filtered-out rows do not affect
+// layout, so leaving them in place avoids moving their nested killmail tables.
+function reorderVisibleRows(columnIndex, isAscending) {
+  const resultTable = document.getElementById("result");
+  if (!resultTable) return;
+  const tbody = resultTable.querySelector("tbody");
+  if (!tbody) return;
+
+  const keyed = [];
+  const children = tbody.children;
+  for (let i = 0; i < children.length; i++) {
+    const row = children[i];
+    if (row.classList.contains("filtered-out")) continue;
+    const value = getRowSortValue(row, columnIndex);
+    keyed.push({ row: row, value: value, text: String(value || "").toLowerCase() });
+  }
+  if (keyed.length < 2) return;
+
+  keyed.sort((a, b) => {
+    if (typeof a.value === "number" && typeof b.value === "number") {
+      return isAscending ? a.value - b.value : b.value - a.value;
     }
-    const aStr = String(aValue || "").toLowerCase();
-    const bStr = String(bValue || "").toLowerCase();
-    return isAscending ? aStr.localeCompare(bStr) : bStr.localeCompare(aStr);
+    return isAscending ? a.text.localeCompare(b.text) : b.text.localeCompare(a.text);
   });
-  
-  // Batch-reorder rows in a single DOM mutation
+
   const fragment = document.createDocumentFragment();
-  for (let i = 0; i < rows.length; i++) fragment.appendChild(rows[i]);
-  tbody.replaceChildren(fragment);
-  
-  // Re-apply security filters only when filters are active
-  if (hasActiveFilters()) applySecurityFilters();
+  for (let i = 0; i < keyed.length; i++) fragment.appendChild(keyed[i].row);
+  tbody.appendChild(fragment);
+}
+
+// Cache of sort keys per row, so toggling the same column reuses prior DOM reads.
+const rowSortValueCache = new WeakMap();
+function getRowSortValue(row, columnIndex) {
+  let values = rowSortValueCache.get(row);
+  if (!values) {
+    values = {};
+    rowSortValueCache.set(row, values);
+  }
+  if (Object.prototype.hasOwnProperty.call(values, columnIndex)) return values[columnIndex];
+  const cell = row.cells[columnIndex];
+  const value = cell ? getCellValue(cell, columnIndex) : "";
+  values[columnIndex] = value;
+  return value;
 }
 
 function hasActiveFilters() {

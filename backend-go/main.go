@@ -5405,27 +5405,11 @@ func getHubsClosestJumpClonesData() []HubClosestStationRow {
 	return result
 }
 
-// renderTradeHubFilterCSS returns CSS :has() rules for trade hub row visibility, one per hub.
+// renderTradeHubFilterCSS is retained for template compatibility. Trade hub visibility
+// is applied with cached row metadata and a row class instead of per-hub :has() rules,
+// which forced body-wide style recalculation on every filter change.
 func renderTradeHubFilterCSS() template.HTML {
-	rows := getHubsClosestJumpClonesData()
-	if len(rows) == 0 {
-		return ""
-	}
-	var b strings.Builder
-	b.WriteString("<style>")
-	for _, row := range rows {
-		hub := template.HTMLEscapeString(strings.ToLower(row.HubName))
-		if hub == "" {
-			continue
-		}
-		b.WriteString("body:has(.trade-hub-checkbox[data-trade-hub=\"")
-		b.WriteString(hub)
-		b.WriteString("\"]:not(:checked)) tr[data-trade-hub-row=\"")
-		b.WriteString(hub)
-		b.WriteString("\"]{display:none!important;}")
-	}
-	b.WriteString("</style>")
-	return template.HTML(b.String()) // #nosec G203 -- server-generated CSS
+	return ""
 }
 
 // renderJumpCloneTableHTML returns the tbody rows HTML for the jump clone table (server-rendered)

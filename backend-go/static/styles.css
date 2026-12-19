@@ -1336,20 +1336,10 @@
         #result tr.filtered-out {
             display: none;
         }
-        /* CSS-based security class filtering (no JS needed).
-           data-sec already accounts for lawless escalation: a lawless lowsec row is data-sec="nullsec"
-           (controlled by "Nullsec and lawless lowsec"), a lawless highsec row is data-sec="lowsec"
-           (controlled by "Lowsec and lawless highsec"). */
-        body:has(#filter-lowsec:not(:checked)) #result tr[data-sec="lowsec"],
-        body:has(#filter-nullsec:not(:checked)) #result tr[data-sec="nullsec"],
-        body:has(#filter-gatecamps:checked) #result tr:has(.route-warning-sign) {
-            display: none !important;
-        }
-        /* Highsec militia: hide kill rows and system rows with only highsec kills when unchecked */
-        body:has(#militia-highsec:not(:checked)) .killmail-row[data-source="highsec-station"] {
-            display: none !important;
-        }
-        body:has(#militia-highsec:not(:checked)) #result tr:has(.killmail-row[data-source="highsec-station"]):not(:has(.killmail-row:not([data-source="highsec-station"]))) {
+        /* Security filters toggle this single class on <body>. Matching a body class is
+           much cheaper than the previous body-wide :has() selectors, and system rows get
+           the .filtered-out class from the one-pass filter loop. */
+        body.hide-highsec .killmail-row[data-source="highsec-station"] {
             display: none !important;
         }
         /* Filter indicator icon pinned at top-left of table */
