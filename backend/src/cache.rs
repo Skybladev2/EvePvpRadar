@@ -147,8 +147,10 @@ impl KillCache {
             Ok(c) => c,
             Err(_) => return,
         };
+        let mut degraded = false;
         let sequence = loop {
             let url = format!("{R2Z2_BASE}/sequence.json");
+            let mut retry = Duration::from_secs(30);
             match client
                 .get(&url)
                 .header("User-Agent", &self.user_agent)
@@ -157,11 +159,29 @@ impl KillCache {
             {
                 Ok(r) if r.status().is_success() => match r.json::<serde_json::Value>() {
                     Ok(v) => break v.get("sequence").and_then(|s| s.as_i64()).unwrap_or(0),
-                    Err(_) => {}
+                    Err(e) => eprintln!("sequence.json parse failed: {e}"),
                 },
-                _ => {}
+                Ok(r) => {
+                    if let Some(secs) = r
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                    {
+                        retry = Duration::from_secs(secs.clamp(1, 3600));
+                    }
+                    eprintln!("sequence.json returned HTTP {} (retrying in {}s)", r.status(), retry.as_secs());
+                }
+                Err(e) => eprintln!("sequence.json request failed: {e}"),
             }
-            std::thread::sleep(Duration::from_secs(30));
+            if !degraded {
+                degraded = true;
+                // Serve the site without live killmails rather than staying
+                // not-ready while R2Z2 is unreachable or rate limiting us.
+                eprintln!("R2Z2 unavailable; starting in degraded mode and retrying in background");
+                self.mark_warmup_complete();
+            }
+            std::thread::sleep(retry);
         };
         let sleep_between = env_ms("R2Z2_SLEEP_BETWEEN_MS", 100);
         let sleep_on_404 = env_ms("R2Z2_SLEEP_ON_404_MS", 6000);
