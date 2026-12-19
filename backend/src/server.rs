@@ -13,7 +13,9 @@ use axum::routing::get;
 use axum::Router;
 use base64::Engine;
 use serde::Deserialize;
+use std::io::{Read, Write};
 use std::sync::Arc;
+use std::time::UNIX_EPOCH;
 
 pub fn build_router(state: Arc<AppState>) -> Router {
     let metrics_state = state.clone();
@@ -85,7 +87,7 @@ struct SearchQuery {
     term: String,
 }
 
-async fn systems_search(State(state): State<Arc<AppState>>, Query(q): Query<SearchQuery>) -> Response {
+async fn systems_search(State(state): State<Arc<AppState>>, headers: HeaderMap, Query(q): Query<SearchQuery>) -> Response {
     let mut results = Vec::new();
     if !q.term.is_empty() {
         let needle = q.term.to_lowercase();
@@ -100,38 +102,141 @@ async fn systems_search(State(state): State<Arc<AppState>>, Query(q): Query<Sear
         results.sort_by(|a, b| a.system_name.cmp(&b.system_name));
     }
     let body = serde_json::to_vec(&results).unwrap_or_else(|_| b"[]".to_vec());
-    let mut resp = Response::new(Body::from(body));
-    resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    let mut resp = text_response(&headers, "application/json", body, now_unix());
     resp.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     resp
 }
 
-fn maybe_gzip(headers: &HeaderMap, body: Vec<u8>) -> Vec<u8> {
-    let accepts = headers
-        .get(header::ACCEPT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.contains("gzip"))
-        .unwrap_or(false);
-    if !accepts || body.len() < 1024 {
-        return body;
-    }
-    use flate2::write::GzEncoder;
-    use flate2::Compression;
-    use std::io::Write;
-    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
-    if enc.write_all(&body).is_ok() {
-        if let Ok(out) = enc.finish() {
-            return out;
+const COMPRESSION_MIN_BYTES: usize = 1024;
+
+/// Parse a q-value for one coding from an Accept-Encoding header.
+fn encoding_quality(headers: &HeaderMap, name: &str) -> f32 {
+    let Some(value) = headers.get(header::ACCEPT_ENCODING).and_then(|v| v.to_str().ok()) else {
+        return 0.0;
+    };
+    for part in value.split(',') {
+        let mut pieces = part.trim().split(';');
+        let token = pieces.next().unwrap_or("").trim();
+        if !token.eq_ignore_ascii_case(name) {
+            continue;
         }
+        let mut quality = 1.0f32;
+        for param in pieces {
+            if let Some(q) = param.trim().strip_prefix("q=") {
+                quality = q.parse().unwrap_or(0.0);
+            }
+        }
+        return quality;
     }
-    body
+    0.0
 }
 
-fn serve_file(path: std::path::PathBuf, content_type: &'static str) -> Response {
+fn brotli_encode(body: &[u8]) -> Option<Vec<u8>> {
+    // Quality 4 keeps compression fast enough for request-time rendering while
+    // still beating gzip substantially on this HTML/table workload. All served
+    // bodies are already buffered, so this does not change streaming behaviour.
+    let mut reader = brotli::CompressorReader::new(body, 4096, 4, 22);
+    let mut out = Vec::with_capacity(body.len() / 3);
+    reader.read_to_end(&mut out).ok().map(|_| out)
+}
+
+fn gzip_encode(body: &[u8]) -> Option<Vec<u8>> {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(body).ok()?;
+    enc.finish().ok()
+}
+
+fn encode_body(headers: &HeaderMap, body: Vec<u8>) -> (Vec<u8>, Option<&'static str>) {
+    if body.len() < COMPRESSION_MIN_BYTES {
+        return (body, None);
+    }
+    let br_q = encoding_quality(headers, "br");
+    let gzip_q = encoding_quality(headers, "gzip");
+    if br_q > 0.0 && br_q >= gzip_q {
+        if let Some(encoded) = brotli_encode(&body) {
+            return (encoded, Some("br"));
+        }
+    }
+    if gzip_q > 0.0 {
+        if let Some(encoded) = gzip_encode(&body) {
+            return (encoded, Some("gzip"));
+        }
+    }
+    (body, None)
+}
+
+fn weak_etag(body: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(body);
+    format!("W/\"{:x}\"", h.finalize())
+}
+
+fn etag_matches(if_none_match: &str, etag: &str) -> bool {
+    fn normalize(tag: &str) -> &str {
+        tag.trim().strip_prefix("W/").unwrap_or(tag.trim())
+    }
+    let target = normalize(etag);
+    if_none_match
+        .split(',')
+        .map(str::trim)
+        .any(|candidate| candidate == "*" || normalize(candidate) == target)
+}
+
+fn not_modified(headers: &HeaderMap, etag: &str, last_modified: i64) -> bool {
+    if let Some(imm) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
+        return etag_matches(imm, etag);
+    }
+    if let Some(ims) = headers.get(header::IF_MODIFIED_SINCE).and_then(|v| v.to_str().ok()) {
+        return parse_http_date(ims).map(|t| last_modified <= t).unwrap_or(false);
+    }
+    false
+}
+
+fn text_response(headers: &HeaderMap, content_type: &'static str, body: Vec<u8>, last_modified: i64) -> Response {
+    let etag = weak_etag(&body);
+    let etag_header = HeaderValue::from_str(&etag).unwrap();
+    let lm_header = HeaderValue::from_str(&http_date(last_modified)).unwrap();
+    if not_modified(headers, &etag, last_modified) {
+        let mut resp = StatusCode::NOT_MODIFIED.into_response();
+        resp.headers_mut().insert(header::ETAG, etag_header);
+        resp.headers_mut().insert(header::LAST_MODIFIED, lm_header);
+        resp.headers_mut().insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+        return resp;
+    }
+    let compressible = content_type.starts_with("text/")
+        || content_type.contains("json")
+        || content_type.contains("javascript")
+        || content_type.contains("svg")
+        || content_type.contains("xml");
+    let (encoded, encoding) = if compressible { encode_body(headers, body) } else { (body, None) };
+    let mut resp = Response::new(Body::from(encoded));
+    resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    resp.headers_mut().insert(header::ETAG, etag_header);
+    resp.headers_mut().insert(header::LAST_MODIFIED, lm_header);
+    resp.headers_mut().insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    if let Some(encoding) = encoding {
+        resp.headers_mut().insert(header::CONTENT_ENCODING, HeaderValue::from_static(encoding));
+    }
+    resp
+}
+
+fn file_last_modified(path: &std::path::Path) -> i64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or_else(now_unix)
+}
+
+fn serve_file(headers: &HeaderMap, path: std::path::PathBuf, content_type: &'static str) -> Response {
     match std::fs::read(&path) {
         Ok(data) => {
-            let mut resp = Response::new(Body::from(data));
-            resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+            let last_modified = file_last_modified(&path);
+            let mut resp = text_response(headers, content_type, data, last_modified);
             resp.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
             resp
         }
@@ -139,17 +244,17 @@ fn serve_file(path: std::path::PathBuf, content_type: &'static str) -> Response 
     }
 }
 
-async fn serve_systems_json(State(state): State<Arc<AppState>>) -> Response {
-    serve_file(state.cfg.generated_dir.join("systems.json"), "application/json")
+async fn serve_systems_json(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    serve_file(&headers, state.cfg.generated_dir.join("systems.json"), "application/json")
 }
-async fn serve_types_json(State(state): State<Arc<AppState>>) -> Response {
-    serve_file(state.cfg.generated_dir.join("types.json"), "application/json")
+async fn serve_types_json(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    serve_file(&headers, state.cfg.generated_dir.join("types.json"), "application/json")
 }
-async fn serve_trade_hubs_json(State(state): State<Arc<AppState>>) -> Response {
-    serve_file(state.cfg.data_dir.join("qualified_trade_hubs.json"), "application/json")
+async fn serve_trade_hubs_json(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    serve_file(&headers, state.cfg.data_dir.join("qualified_trade_hubs.json"), "application/json")
 }
 
-async fn jump_clones_json(State(state): State<Arc<AppState>>) -> Response {
+async fn jump_clones_json(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let rows = state.hubs_rows();
     let out: Vec<serde_json::Value> = rows
         .into_iter()
@@ -167,9 +272,7 @@ async fn jump_clones_json(State(state): State<Arc<AppState>>) -> Response {
         })
         .collect();
     let body = serde_json::to_vec(&out).unwrap_or_else(|_| b"[]".to_vec());
-    let mut resp = Response::new(Body::from(body));
-    resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    resp
+    text_response(&headers, "application/json", body, now_unix())
 }
 
 async fn proximity_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -267,14 +370,7 @@ async fn proximity_handler(State(state): State<Arc<AppState>>, headers: HeaderMa
         html_escape(&system_name)
     );
     let _ = start;
-    let accepts_gzip = headers.get(header::ACCEPT_ENCODING).and_then(|v| v.to_str().ok()).map(|v| v.contains("gzip")).unwrap_or(false);
-    let mut resp = Response::new(Body::from(maybe_gzip(&headers, format!("{meta}{table}").into_bytes())));
-    resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
-    if accepts_gzip {
-        resp.headers_mut().insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-        resp.headers_mut().insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
-    }
-    resp
+    text_response(&headers, "text/html; charset=utf-8", format!("{meta}{table}").into_bytes(), now)
 }
 
 async fn near_trade_hubs_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -283,14 +379,12 @@ async fn near_trade_hubs_handler(State(state): State<Arc<AppState>>, headers: He
         .unwrap_or_default();
     let near = state.near_html_for(&faction);
     let body = if near.is_empty() { "<div>Loading…</div>".to_string() } else { near };
-    let body = maybe_gzip(&headers, body.into_bytes());
-    let mut resp = Response::new(Body::from(body));
-    resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html"));
+    let last_modified = {
+        let t = *state.ready.last_rebuild.lock().unwrap();
+        if t > 0 { t } else { now_unix() }
+    };
+    let mut resp = text_response(&headers, "text/html", body.into_bytes(), last_modified);
     resp.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
-    if headers.get(header::ACCEPT_ENCODING).and_then(|v| v.to_str().ok()).map(|v| v.contains("gzip")).unwrap_or(false) {
-        resp.headers_mut().insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-        resp.headers_mut().insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
-    }
     resp
 }
 
@@ -357,16 +451,11 @@ async fn robots_handler(State(state): State<Arc<AppState>>, method: Method) -> R
     resp
 }
 
-async fn favicon_handler(State(state): State<Arc<AppState>>) -> Response {
-    let Ok(data) = std::fs::read(state.cfg.static_dir.join("images/favicon.svg")) else {
-        return not_found().await;
-    };
-    let mut resp = Response::new(Body::from(data));
-    resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("image/svg+xml"));
-    resp
+async fn favicon_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    serve_file(&headers, state.cfg.static_dir.join("images/favicon.svg"), "image/svg+xml")
 }
 
-async fn icons_handler(State(state): State<Arc<AppState>>, Path(path): Path<String>) -> Response {
+async fn icons_handler(State(state): State<Arc<AppState>>, headers: HeaderMap, Path(path): Path<String>) -> Response {
     if path.contains("..") || path.contains('/') || path.contains('\\') {
         return not_found().await;
     }
@@ -379,7 +468,7 @@ async fn icons_handler(State(state): State<Arc<AppState>>, Path(path): Path<Stri
     ];
     let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
     let ct = TYPES.iter().find(|(e, _)| *e == ext).map(|(_, c)| *c).unwrap_or("application/octet-stream");
-    serve_file(p, ct)
+    serve_file(&headers, p, ct)
 }
 
 async fn index_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -407,29 +496,9 @@ async fn index_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -
         return render_index_response(&state, &headers, &jump, &initial, &auth_json);
     }
 
-    if let Some(cached) = state.ready.index_cache.read().unwrap().as_ref().map(|c| (c.html.clone(), c.etag.clone(), c.last_modified)) {
-        let (html, etag, lm) = cached;
-        if let Some(imm) = headers.get("If-None-Match").and_then(|v| v.to_str().ok()) {
-            if imm == etag {
-                let mut resp = StatusCode::NOT_MODIFIED.into_response();
-                resp.headers_mut().insert(header::ETAG, HeaderValue::from_str(&etag).unwrap());
-                resp.headers_mut().insert(header::LAST_MODIFIED, HeaderValue::from_str(&http_date(lm)).unwrap());
-                return resp;
-            }
-        }
-        if let Some(ims) = headers.get("If-Modified-Since").and_then(|v| v.to_str().ok()) {
-            if parse_http_date(ims).map(|t| lm <= t).unwrap_or(false) {
-                let mut resp = StatusCode::NOT_MODIFIED.into_response();
-                resp.headers_mut().insert(header::ETAG, HeaderValue::from_str(&etag).unwrap());
-                resp.headers_mut().insert(header::LAST_MODIFIED, HeaderValue::from_str(&http_date(lm)).unwrap());
-                return resp;
-            }
-        }
-        let mut resp = Response::new(Body::from(html));
-        resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
-        resp.headers_mut().insert(header::ETAG, HeaderValue::from_str(&etag).unwrap());
-        resp.headers_mut().insert(header::LAST_MODIFIED, HeaderValue::from_str(&http_date(lm)).unwrap());
-        return resp;
+    if let Some(cached) = state.ready.index_cache.read().unwrap().as_ref().map(|c| (c.html.clone(), c.last_modified)) {
+        let (html, lm) = cached;
+        return text_response(&headers, "text/html; charset=utf-8", html, lm);
     }
 
     let (jump, initial) = state.initial_index_parts("");
@@ -478,7 +547,7 @@ fn render_index_body(
 
 fn render_index_response(
     state: &Arc<AppState>,
-    _headers: &HeaderMap,
+    headers: &HeaderMap,
     jump: &str,
     initial: &str,
     auth_json: &serde_json::Value,
@@ -486,8 +555,81 @@ fn render_index_response(
     let Some(body) = render_index_body(state, jump, initial, auth_json) else {
         return (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
     };
-    let mut resp = Response::new(Body::from(body));
-    resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
-    resp
+    let last_modified = {
+        let t = *state.ready.last_rebuild.lock().unwrap();
+        if t > 0 { t } else { now_unix() }
+    };
+    text_response(headers, "text/html; charset=utf-8", body.into_bytes(), last_modified)
 }
 
+
+#[cfg(test)]
+mod encoding_tests {
+    use super::*;
+
+    fn repetitive_body() -> Vec<u8> {
+        "<tr><td>Jita</td><td>1.0</td></tr>".repeat(40_000).into_bytes()
+    }
+
+    #[test]
+    fn brotli_is_preferred_and_roundtrips() {
+        let body = repetitive_body();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, br"));
+        let (encoded, encoding) = encode_body(&headers, body.clone());
+        assert_eq!(encoding, Some("br"));
+        assert!(encoded.len() < body.len() / 10, "brotli should shrink repetitive HTML substantially");
+        let mut decoder = brotli::Decompressor::new(&encoded[..], 4096);
+        let mut decoded = Vec::new();
+        decoder.read_to_end(&mut decoded).unwrap();
+        assert_eq!(decoded, body);
+    }
+
+    #[test]
+    fn gzip_is_used_when_brotli_is_not_accepted() {
+        let body = repetitive_body();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+        let (encoded, encoding) = encode_body(&headers, body);
+        assert_eq!(encoding, Some("gzip"));
+        assert!(!encoded.is_empty());
+    }
+
+    #[test]
+    fn response_sets_brotli_and_validators() {
+        let body = repetitive_body();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, br"));
+        let resp = text_response(&headers, "text/html", body, 100);
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(header::CONTENT_ENCODING).unwrap(), "br");
+        assert!(resp.headers().get(header::ETAG).is_some());
+        assert!(resp.headers().get(header::LAST_MODIFIED).is_some());
+        assert_eq!(resp.headers().get(header::VARY).unwrap(), "Accept-Encoding");
+    }
+
+    #[test]
+    fn conditional_request_returns_304() {
+        let body = repetitive_body();
+        let etag = weak_etag(&body);
+        let mut headers = HeaderMap::new();
+        headers.insert(header::IF_NONE_MATCH, HeaderValue::from_str(&etag).unwrap());
+        let resp = text_response(&headers, "text/html", body, 100);
+        assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(resp.headers().get(header::ETAG).unwrap(), &HeaderValue::from_str(&etag).unwrap());
+    }
+
+    #[test]
+    fn weak_etag_matches_conditional_requests() {
+        let etag = r#"W/"abc123""#;
+        let mut headers = HeaderMap::new();
+        headers.insert(header::IF_NONE_MATCH, HeaderValue::from_static(r#"W/"abc123""#));
+        assert!(not_modified(&headers, etag, 100));
+        headers.insert(header::IF_NONE_MATCH, HeaderValue::from_static(r#""abc123""#));
+        assert!(not_modified(&headers, etag, 100));
+        headers.remove(header::IF_NONE_MATCH);
+        headers.insert(header::IF_MODIFIED_SINCE, HeaderValue::from_str(&http_date(100)).unwrap());
+        assert!(not_modified(&headers, etag, 100));
+        assert!(!not_modified(&headers, etag, 101));
+    }
+}

@@ -27,6 +27,7 @@ rand = "0.8"
 sha2 = "0.10"
 percent-encoding = "2"
 tower-http = { version = "0.6", features = ["compression-gzip"] }
+brotli = "9.1.6"
 
 [profile.release]
 opt-level = 3

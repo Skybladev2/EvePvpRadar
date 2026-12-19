@@ -17,7 +17,7 @@ HTML rendering, and Prometheus metrics.
 | `src/proximity.rs` | proximity route batching and LRU cache |
 | `src/render.rs` | server-rendered tables, killmail rows, SSO icon assets |
 | `src/auth.rs` | EVE SSO handlers and session cookies |
-| `src/server.rs` | routes, gzip, ETag/Last-Modified, static files |
+| `src/server.rs` | routes, Brotli/gzip, ETag/Last-Modified, static files |
 | `src/metrics.rs` | Prometheus text output |
 
 The crate uses its local `sde/`, `generated/`, `static/`, and `data/` directories

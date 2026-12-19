@@ -1,12 +1,17 @@
 # Primary backend: Rust port (see backend/README.md).
 
 # ---- Rust build stage ----
-FROM rust:1.100-bookworm AS builder
+# Build against musl so the runtime image can stay on scratch: no libc, shell,
+# package manager, or Debian userland in production.
+FROM rust:1.100-alpine AS builder
+
+RUN apk add --no-cache ca-certificates cmake gcc make musl-dev perl
 
 WORKDIR /src
 COPY backend/Cargo.toml backend/Cargo.lock ./
 COPY backend/src ./src
-RUN cargo build --release --locked --bin evepvpradar
+RUN cargo build --release --locked --bin evepvpradar --target x86_64-unknown-linux-musl && \
+    mkdir -p /app/sde /app/generated /app/logs
 
 # ---- Static asset minify stage ----
 # The Rust binary reads static assets at runtime, so minify them before copying
@@ -23,17 +28,15 @@ RUN npx --yes esbuild@${ESBUILD_VERSION} \
       ./static/styles.css --outfile=./static/styles.css
 
 # ---- Runtime stage ----
-FROM debian:bookworm-slim
+FROM scratch
 
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates && \
-    rm -rf /var/lib/apt/lists/*
-
-WORKDIR /app
-COPY --from=builder /src/target/release/evepvpradar /app/evepvpradar
+COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder /src/target/x86_64-unknown-linux-musl/release/evepvpradar /app/evepvpradar
 COPY --from=static-assets /static/static /app/static
 COPY backend/data /app/data
-RUN mkdir -p /app/sde /app/generated /app/logs
+COPY --from=builder /app/sde /app/sde
+COPY --from=builder /app/generated /app/generated
+COPY --from=builder /app/logs /app/logs
 
 ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
     SDE_DIR=/app/sde \
