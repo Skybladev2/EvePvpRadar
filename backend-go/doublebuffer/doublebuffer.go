@@ -12,21 +12,24 @@ import (
 type DoubleBuffer[T any] struct {
 	// Two instances of the collection
 	instances [2]*T
-	
+
 	// Current instance index (0 or 1) - accessed atomically
 	currentIdx int32
-	
+
 	// Writer queue - semaphore to allow one writer at a time
 	writerSem chan struct{}
-	
+
 	// Tracks active readers for debugging
 	activeReaders int64
-	
+
 	// Tracks active writers for debugging
 	activeWriters int64
-	
+
 	// Copy function to deep copy the collection
 	copyFn func(*T) *T
+
+	// writeHook refreshes derived state after each modification, before publication.
+	writeHook func(*T)
 }
 
 // NewDoubleBuffer creates a new double-buffered collection.
@@ -34,7 +37,7 @@ type DoubleBuffer[T any] struct {
 // copyFn: function to deep copy the collection type T
 func NewDoubleBuffer[T any](initialValue *T, copyFn func(*T) *T) *DoubleBuffer[T] {
 	db := &DoubleBuffer[T]{
-		instances: [2]*T{initialValue, copyFn(initialValue)},
+		instances:  [2]*T{initialValue, copyFn(initialValue)},
 		currentIdx: 0,
 		writerSem:  make(chan struct{}, 1), // Binary semaphore
 		copyFn:     copyFn,
@@ -48,7 +51,7 @@ func NewDoubleBuffer[T any](initialValue *T, copyFn func(*T) *T) *DoubleBuffer[T
 // The returned function uses only atomic loads (lock-free); it does not block writers.
 func (db *DoubleBuffer[T]) Read() func() *T {
 	atomic.AddInt64(&db.activeReaders, 1)
-	
+
 	// Return function that accesses the current instance
 	// Note: We read the index atomically each time to handle swaps correctly
 	// Since writers work on copies and swap atomically, this is safe
@@ -79,6 +82,12 @@ func (db *DoubleBuffer[T]) WriteSwap(newValue *T) {
 	atomic.StoreInt32(&db.currentIdx, int32(writeIdx))
 }
 
+// SetWriteHook installs a callback invoked after each Write modification and before
+// the updated value is published. It must be called before writers start.
+func (db *DoubleBuffer[T]) SetWriteHook(hook func(*T)) {
+	db.writeHook = hook
+}
+
 // Write queues a write operation and provides exclusive access to a copy for modification.
 // The modifyFn receives a copy of the current collection to modify.
 // After modification, the instances are swapped atomically.
@@ -86,22 +95,25 @@ func (db *DoubleBuffer[T]) Write(modifyFn func(*T)) {
 	// Wait for write permission (queued via semaphore)
 	atomic.AddInt64(&db.activeWriters, 1)
 	<-db.writerSem
-	
+
 	defer func() {
 		atomic.AddInt64(&db.activeWriters, -1)
 		db.writerSem <- struct{}{} // Release semaphore for next writer
 	}()
-	
+
 	// Get the non-current instance (the one we'll modify)
 	currentIdx := atomic.LoadInt32(&db.currentIdx)
 	writeIdx := 1 - currentIdx
-	
+
 	// Deep copy current collection to write buffer
 	db.instances[writeIdx] = db.copyFn(db.instances[currentIdx])
-	
+
 	// Modify the copy
 	modifyFn(db.instances[writeIdx])
-	
+	if db.writeHook != nil {
+		db.writeHook(db.instances[writeIdx])
+	}
+
 	// Atomically swap: make write buffer the new current
 	atomic.StoreInt32(&db.currentIdx, int32(writeIdx))
 }

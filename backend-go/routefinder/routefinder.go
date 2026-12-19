@@ -117,6 +117,20 @@ type GraphData struct {
 	SystemIDToName map[int]string
 	// Thera signatures: systemID -> TheraSignatureInfo
 	TheraSignatures map[int]TheraSignatureInfo
+
+	// index is a compact, dense representation of Adjacency used by the BFS hot path.
+	// It is immutable once published; graph writes rebuild it before swapping buffers.
+	index *graphIndex
+}
+
+// graphIndex maps system IDs to dense node indexes and stores the adjacency list in
+// compressed form. BFS then performs slice indexing instead of map lookups, which is
+// the difference between tens of microseconds and a few microseconds per route.
+type graphIndex struct {
+	systemIDs []int         // dense node index -> system ID
+	systemIdx map[int]int32 // system ID -> dense node index
+	offsets   []int32       // node -> start in neighbors; len(nodes)+1 entries
+	neighbors []int32       // concatenated adjacency lists
 }
 
 // copyGraphData creates a deep copy of GraphData
@@ -126,6 +140,7 @@ func copyGraphData(src *GraphData) *GraphData {
 		SystemNameToID:  make(map[string]int),
 		SystemIDToName:  make(map[int]string),
 		TheraSignatures: make(map[int]TheraSignatureInfo),
+		index:           src.index, // immutable; writers replace it after mutating Adjacency
 	}
 
 	// Deep copy adjacency map
@@ -179,6 +194,17 @@ type RouteFinder struct {
 	theraAPIBaseURL string
 	// User-Agent sent with HTTP requests
 	userAgent string
+
+	// bfsPool reuses BFS scratch buffers across route lookups. Workspaces are only
+	// returned when no caller retains their slices (FindShortestRoute does not).
+	bfsPool sync.Pool // holds *bfsWorkspace
+}
+
+type bfsWorkspace struct {
+	visited    []uint32
+	parents    []int32
+	queue      []int32
+	generation uint32
 }
 
 // Route represents a path between two systems
@@ -200,6 +226,11 @@ type ShortestPaths struct {
 	Source    int
 	Distances map[int]int
 	Parents   map[int]int
+
+	// Dense BFS state retained so BuildPath can avoid map lookups.
+	index     *graphIndex
+	sourceIdx int32
+	parentIdx []int32
 }
 
 // TheraSignature represents a Thera wormhole signature from EVE Scout API
@@ -249,6 +280,9 @@ func NewRouteFinder(systems []System) *RouteFinder {
 		httpClient:      &http.Client{Timeout: 10 * time.Second},
 		theraAPIBaseURL: "https://api.eve-scout.com",
 	}
+	// Keep the compact BFS index in sync with every graph mutation, including
+	// mutations performed by tests or other callers through graphData.Write.
+	rf.graphData.SetWriteHook(rebuildGraphIndex)
 
 	if len(systems) > 0 {
 		rf.buildGraph(systems)
@@ -340,6 +374,39 @@ func applyTheraConnections(data *GraphData, signatures map[int]TheraSignatureInf
 	}
 }
 
+// rebuildGraphIndex recreates the compact BFS representation from Adjacency.
+// Graph changes are rare, so the one-off cost is negligible compared with route lookups.
+func rebuildGraphIndex(data *GraphData) {
+	n := len(data.Adjacency)
+	idx := &graphIndex{
+		systemIDs: make([]int, 0, n),
+		systemIdx: make(map[int]int32, n),
+	}
+	// Assign every dense node index first so neighbor IDs resolve regardless of map order.
+	for systemID := range data.Adjacency {
+		idx.systemIdx[systemID] = int32(len(idx.systemIDs))
+		idx.systemIDs = append(idx.systemIDs, systemID)
+	}
+	idx.offsets = make([]int32, n+1)
+	neighborCount := 0
+	for _, neighbors := range data.Adjacency {
+		neighborCount += len(neighbors)
+	}
+	idx.neighbors = make([]int32, 0, neighborCount)
+	for nodeIdx, systemID := range idx.systemIDs {
+		idx.offsets[nodeIdx] = int32(len(idx.neighbors))
+		for _, neighborID := range data.Adjacency[systemID] {
+			neighborIdx, ok := idx.systemIdx[neighborID]
+			if !ok {
+				continue // destination is not a graph node (should not happen)
+			}
+			idx.neighbors = append(idx.neighbors, neighborIdx)
+		}
+	}
+	idx.offsets[n] = int32(len(idx.neighbors))
+	data.index = idx
+}
+
 func appendUniqueNeighbor(neighbors []int, id int) []int {
 	for _, existing := range neighbors {
 		if existing == id {
@@ -378,6 +445,35 @@ func stripTheraWormholeEdges(data *GraphData) {
 	data.Adjacency[TheraSystemID] = nil
 }
 
+// getBFSWorkspace returns reusable BFS buffers sized for the current graph.
+func (rf *RouteFinder) getBFSWorkspace(nodeCount int) *bfsWorkspace {
+	if v := rf.bfsPool.Get(); v != nil {
+		ws := v.(*bfsWorkspace)
+		if len(ws.visited) >= nodeCount {
+			ws.generation++
+			if ws.generation == 0 {
+				for i := range ws.visited {
+					ws.visited[i] = 0
+				}
+				ws.generation = 1
+			}
+			ws.parents = ws.parents[:nodeCount]
+			ws.queue = ws.queue[:0]
+			return ws
+		}
+	}
+	return &bfsWorkspace{
+		visited:    make([]uint32, nodeCount),
+		parents:    make([]int32, nodeCount),
+		queue:      make([]int32, 0, 1024),
+		generation: 1,
+	}
+}
+
+func (rf *RouteFinder) putBFSWorkspace(ws *bfsWorkspace) {
+	rf.bfsPool.Put(ws)
+}
+
 // FindShortestRoute finds the shortest route between two systems using BFS.
 // maxJumps limits the search: when > 0, stops exploring paths exceeding this length (returns error if no shorter route).
 func (rf *RouteFinder) FindShortestRoute(fromSystemID, toSystemID, maxJumps int) (*Route, error) {
@@ -395,54 +491,76 @@ func (rf *RouteFinder) FindShortestRoute(fromSystemID, toSystemID, maxJumps int)
 		}, nil
 	}
 
-	// BFS to find shortest path
-	queue := [][]int{{fromSystemID}}
-	visited := make(map[int]bool)
-	visited[fromSystemID] = true
+	idx := data.index
+	if idx == nil {
+		return nil, fmt.Errorf("no route found from system %d to system %d", fromSystemID, toSystemID)
+	}
+	start, ok := idx.systemIdx[fromSystemID]
+	if !ok {
+		return nil, fmt.Errorf("no route found from system %d to system %d", fromSystemID, toSystemID)
+	}
+	goal, ok := idx.systemIdx[toSystemID]
+	if !ok {
+		return nil, fmt.Errorf("no route found from system %d to system %d", fromSystemID, toSystemID)
+	}
+	zarzakh := int32(-1)
+	if z, exists := idx.systemIdx[ZarzakhSystemID]; exists {
+		zarzakh = z
+	}
 
-	for len(queue) > 0 {
-		path := queue[0]
-		queue = queue[1:]
+	ws := rf.getBFSWorkspace(len(idx.systemIDs))
+	defer rf.putBFSWorkspace(ws)
+	visited, parents, queue := ws.visited, ws.parents, &ws.queue
+	visited[start] = ws.generation
+	*queue = append(*queue, start)
 
-		// Early termination: if current path already exceeds maxJumps, no shorter route exists
-		jumps := len(path) - 1
-		if maxJumps > 0 && jumps > maxJumps {
-			return nil, fmt.Errorf("no route within %d jumps from system %d to system %d", maxJumps, fromSystemID, toSystemID)
+	for head, depth := 0, 0; head < len(*queue); depth++ {
+		if maxJumps > 0 && depth >= maxJumps {
+			break
 		}
-
-		currentSystemID := path[len(path)-1]
-		neighbors := data.Adjacency[currentSystemID]
-
-		for _, neighborID := range neighbors {
-			// Skip Zarzakh: game mechanics disallow flying through this system
-			if neighborID == ZarzakhSystemID {
-				continue
-			}
-			if neighborID == toSystemID {
-				// Found the destination
-				finalPath := append(path, neighborID)
-				return &Route{
-					FromSystemID:   fromSystemID,
-					ToSystemID:     toSystemID,
-					FromSystemName: data.SystemIDToName[fromSystemID],
-					ToSystemName:   data.SystemIDToName[toSystemID],
-					Jumps:          len(finalPath) - 1,
-					Path:           finalPath,
-				}, nil
-			}
-
-			if !visited[neighborID] {
-				visited[neighborID] = true
-				newPath := make([]int, len(path)+1)
-				copy(newPath, path)
-				newPath[len(path)] = neighborID
-				queue = append(queue, newPath)
+		levelEnd := len(*queue)
+		for ; head < levelEnd; head++ {
+			current := (*queue)[head]
+			for _, neighbor := range idx.neighbors[idx.offsets[current]:idx.offsets[current+1]] {
+				if neighbor == zarzakh || visited[neighbor] == ws.generation {
+					continue
+				}
+				visited[neighbor] = ws.generation
+				parents[neighbor] = current
+				if neighbor == goal {
+					return &Route{
+						FromSystemID:   fromSystemID,
+						ToSystemID:     toSystemID,
+						FromSystemName: data.SystemIDToName[fromSystemID],
+						ToSystemName:   data.SystemIDToName[toSystemID],
+						Jumps:          depth + 1,
+						Path:           buildDensePath(idx, parents, start, goal),
+					}, nil
+				}
+				*queue = append(*queue, neighbor)
 			}
 		}
 	}
 
-	// No route found
+	if maxJumps > 0 {
+		return nil, fmt.Errorf("no route within %d jumps from system %d to system %d", maxJumps, fromSystemID, toSystemID)
+	}
 	return nil, fmt.Errorf("no route found from system %d to system %d", fromSystemID, toSystemID)
+}
+
+// buildDensePath walks dense parent indexes backwards and returns system IDs.
+func buildDensePath(idx *graphIndex, parents []int32, start, goal int32) []int {
+	length := 1
+	for node := goal; node != start; node = parents[node] {
+		length++
+	}
+	path := make([]int, length)
+	node := goal
+	for i := length - 1; i >= 0; i-- {
+		path[i] = idx.systemIDs[node]
+		node = parents[node]
+	}
+	return path
 }
 
 // FindShortestPathsFrom computes shortest-path distances from a source system to all reachable systems.
@@ -451,42 +569,65 @@ func (rf *RouteFinder) FindShortestPathsFrom(fromSystemID, maxJumps int) *Shorte
 	readFn := rf.graphData.Read()
 	data := readFn()
 
-	distances := make(map[int]int, len(data.Adjacency))
-	parents := make(map[int]int, len(data.Adjacency))
-	queue := make([]int, 0, 256)
+	idx := data.index
+	if idx == nil {
+		return &ShortestPaths{Source: fromSystemID, Distances: map[int]int{}, Parents: map[int]int{}}
+	}
+	start, ok := idx.systemIdx[fromSystemID]
+	if !ok {
+		return &ShortestPaths{Source: fromSystemID, Distances: map[int]int{}, Parents: map[int]int{}}
+	}
+	zarzakh := int32(-1)
+	if z, exists := idx.systemIdx[ZarzakhSystemID]; exists {
+		zarzakh = z
+	}
 
-	distances[fromSystemID] = 0
-	parents[fromSystemID] = fromSystemID
-	queue = append(queue, fromSystemID)
+	nodeCount := len(idx.systemIDs)
+	visited := make([]uint32, nodeCount)
+	parents := make([]int32, nodeCount)
+	distances := make([]int32, nodeCount)
+	queue := make([]int32, 0, 1024)
+	visited[start] = 1
+	queue = append(queue, start)
 
-	for len(queue) > 0 {
-		currentSystemID := queue[0]
-		queue = queue[1:]
-		currentDist := distances[currentSystemID]
-
-		if maxJumps > 0 && currentDist >= maxJumps {
-			continue
+	for head, depth := 0, 0; head < len(queue); depth++ {
+		if maxJumps > 0 && depth >= maxJumps {
+			break
 		}
-
-		for _, neighborID := range data.Adjacency[currentSystemID] {
-			// Skip Zarzakh: game mechanics disallow flying through this system.
-			if neighborID == ZarzakhSystemID {
-				continue
+		levelEnd := len(queue)
+		for ; head < levelEnd; head++ {
+			current := queue[head]
+			for _, neighbor := range idx.neighbors[idx.offsets[current]:idx.offsets[current+1]] {
+				if neighbor == zarzakh || visited[neighbor] != 0 {
+					continue
+				}
+				visited[neighbor] = 1
+				parents[neighbor] = current
+				distances[neighbor] = int32(depth + 1)
+				queue = append(queue, neighbor)
 			}
-			if _, seen := distances[neighborID]; seen {
-				continue
-			}
+		}
+	}
 
-			distances[neighborID] = currentDist + 1
-			parents[neighborID] = currentSystemID
-			queue = append(queue, neighborID)
+	distMap := make(map[int]int, len(queue))
+	parentMap := make(map[int]int, len(queue))
+	for _, node := range queue {
+		systemID := idx.systemIDs[node]
+		distMap[systemID] = int(distances[node])
+		if node == start {
+			parentMap[systemID] = systemID
+		} else {
+			parentMap[systemID] = idx.systemIDs[parents[node]]
 		}
 	}
 
 	return &ShortestPaths{
 		Source:    fromSystemID,
-		Distances: distances,
-		Parents:   parents,
+		Distances: distMap,
+		Parents:   parentMap,
+		index:     idx,
+		sourceIdx: start,
+		parentIdx: parents,
 	}
 }
 
@@ -498,6 +639,12 @@ func (rf *RouteFinder) BuildPath(paths *ShortestPaths, toSystemID int) []int {
 	}
 	if _, ok := paths.Distances[toSystemID]; !ok {
 		return nil
+	}
+
+	if paths.index != nil && paths.parentIdx != nil {
+		if goal, ok := paths.index.systemIdx[toSystemID]; ok {
+			return buildDensePath(paths.index, paths.parentIdx, paths.sourceIdx, goal)
+		}
 	}
 
 	rev := make([]int, 0, paths.Distances[toSystemID]+1)
