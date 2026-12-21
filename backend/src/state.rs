@@ -127,6 +127,16 @@ impl AppState {
         self.invalidate_index_cache();
     }
 
+    /// Drop expired OAuth states and sessions that passed the cookie lifetime.
+    pub fn prune_auth_state(&self) {
+        let now = now_unix();
+        self.states.write().unwrap().retain(|_, exp| *exp > now);
+        self.sessions
+            .write()
+            .unwrap()
+            .retain(|_, s| s.created_at + crate::auth::SESSION_TIMEOUT > now);
+    }
+
     pub fn invalidate_index_cache(&self) {
         self.ready.dirty.store(true, Ordering::Release);
         *self.ready.index_cache.write().unwrap() = None;

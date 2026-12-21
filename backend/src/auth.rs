@@ -13,7 +13,7 @@ pub const SESSION_COOKIE: &str = "eve_sso_session";
 const AUTH_URL: &str = "https://login.eveonline.com/v2/oauth/authorize";
 const TOKEN_URL: &str = "https://login.eveonline.com/v2/oauth/token";
 const STATE_TIMEOUT: i64 = 600;
-const SESSION_TIMEOUT: i64 = 86400;
+pub const SESSION_TIMEOUT: i64 = 86400;
 
 #[derive(Clone, Debug)]
 pub struct SsoSession {
@@ -24,6 +24,7 @@ pub struct SsoSession {
     pub access_token: String,
     pub refresh_token: String,
     pub expires_at: i64,
+    pub created_at: i64,
 }
 
 pub fn normalize_origin(raw: &str) -> String {
@@ -63,21 +64,37 @@ fn session_id(headers: &HeaderMap) -> Option<String> {
 
 pub fn get_session(state: &AppState, headers: &HeaderMap) -> Option<SsoSession> {
     let sid = session_id(headers)?;
-    let mut sessions = state.sessions.write().unwrap();
-    let session = sessions.get_mut(&sid)?;
-    if session.expires_at <= now_unix() {
+    let mut session = {
+        let mut sessions = state.sessions.write().unwrap();
+        let now = now_unix();
+        if sessions.get(&sid).map(|s| s.created_at + SESSION_TIMEOUT <= now).unwrap_or(false) {
+            sessions.remove(&sid);
+            return None;
+        }
+        sessions.get(&sid)?.clone()
+    };
+    let now = now_unix();
+    if session.expires_at <= now {
         if session.refresh_token.is_empty() {
-            sessions.remove(&sid);
+            state.sessions.write().unwrap().remove(&sid);
             return None;
         }
-        if refresh_token(state, session).is_err() {
-            sessions.remove(&sid);
+        if refresh_token(state, &mut session).is_err() {
+            state.sessions.write().unwrap().remove(&sid);
             return None;
         }
-    } else if session.expires_at - now_unix() < 300 && !session.refresh_token.is_empty() {
-        let _ = refresh_token(state, session);
+        if let Some(stored) = state.sessions.write().unwrap().get_mut(&sid) {
+            *stored = session.clone();
+        }
+    } else if session.expires_at - now < 300 && !session.refresh_token.is_empty() {
+        // Refresh outside the lock; keep the session if the refresh fails.
+        if refresh_token(state, &mut session).is_ok() {
+            if let Some(stored) = state.sessions.write().unwrap().get_mut(&sid) {
+                *stored = session.clone();
+            }
+        }
     }
-    Some(session.clone())
+    Some(session)
 }
 
 fn refresh_token(state: &AppState, session: &mut SsoSession) -> Result<(), String> {
@@ -175,7 +192,15 @@ pub async fn login(State(state): State<Arc<AppState>>) -> Response {
         return (StatusCode::INTERNAL_SERVER_ERROR, "SSO not configured").into_response();
     }
     let st = random_token();
-    state.states.write().unwrap().insert(st.clone(), now_unix() + STATE_TIMEOUT);
+    {
+        let mut states = state.states.write().unwrap();
+        let now = now_unix();
+        states.retain(|_, exp| *exp > now);
+        if states.len() >= 10_000 {
+            return (StatusCode::TOO_MANY_REQUESTS, "Too many pending logins").into_response();
+        }
+        states.insert(st.clone(), now + STATE_TIMEOUT);
+    }
     let url = format!(
         "{AUTH_URL}?response_type=code&client_id={}&redirect_uri={}&scope={}&state={}",
         urlencode(&state.cfg.sso_client_id),
@@ -286,6 +311,7 @@ pub async fn callback(
         access_token,
         refresh_token,
         expires_at: now_unix() + expires_in,
+        created_at: now_unix(),
     };
     if let Ok(fid) = fetch_character_militia(&state, &session.access_token, character_id) {
         session.militia_faction_id = fid;
@@ -328,11 +354,15 @@ fn fetch_character_militia(state: &AppState, access_token: &str, character_id: i
 /// Refresh a session shortly before token expiry, rescheduling after each success.
 fn start_token_refresh_worker(state: Arc<AppState>, session_id: String) {
     std::thread::spawn(move || loop {
-        let (expires_at, lifetime) = {
+        let (expires_at, lifetime, created_at) = {
             let sessions = state.sessions.read().unwrap();
             let Some(s) = sessions.get(&session_id) else { return };
-            (s.expires_at, s.expires_at - now_unix())
+            (s.expires_at, s.expires_at - now_unix(), s.created_at)
         };
+        if created_at + SESSION_TIMEOUT <= now_unix() {
+            state.sessions.write().unwrap().remove(&session_id);
+            return;
+        }
         if lifetime <= 0 {
             return;
         }

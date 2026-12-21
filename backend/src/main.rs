@@ -76,6 +76,17 @@ fn main() {
             start_insurgency_refresher(world, Some(cb));
         });
     }
+    {
+        // Bound OAuth state and session maps even when visitors abandon a login.
+        let weak = Arc::downgrade(&state);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(300));
+            match weak.upgrade() {
+                Some(state) => state.prune_auth_state(),
+                None => return,
+            }
+        });
+    }
 
     if let Some(path) = &cfg.corpus_path {
         match cache.load_corpus(path) {
