@@ -110,14 +110,20 @@ impl KillCache {
         kill
     }
 
+    fn prune_expired(&self) {
+        let cutoff = now_unix() - 3600;
+        self.kills.write().unwrap().retain(|_, k| {
+            parse_kill_time(&k.killmail_time).map(|t| t > cutoff).unwrap_or(false)
+        });
+    }
+
     pub fn get_recent_kills(&self) -> Vec<CachedKillmail> {
-        let data = self.kills.read().unwrap();
+        // Retention is one hour. Drop expired entries here as well so the
+        // backing map cannot grow for the lifetime of the process.
         let one_hour_ago = now_unix() - 3600;
-        let mut out: Vec<CachedKillmail> = data
-            .values()
-            .filter(|k| parse_kill_time(&k.killmail_time).map(|t| t > one_hour_ago).unwrap_or(false))
-            .cloned()
-            .collect();
+        let mut data = self.kills.write().unwrap();
+        data.retain(|_, k| parse_kill_time(&k.killmail_time).map(|t| t > one_hour_ago).unwrap_or(false));
+        let mut out: Vec<CachedKillmail> = data.values().cloned().collect();
         out.sort_by(|a, b| b.killmail_id.cmp(&a.killmail_id));
         out
     }
@@ -297,7 +303,12 @@ impl KillCache {
         let mut seq = sequence;
         let mut consecutive_404 = 0u32;
         let mut error_backoff = Duration::from_secs(10);
+        let mut last_prune = Instant::now();
         loop {
+            if last_prune.elapsed() >= Duration::from_secs(60) {
+                self.prune_expired();
+                last_prune = Instant::now();
+            }
             limiter.acquire();
             let (km, status, retry_after) = self.fetch_one(&client, seq);
             match status {
@@ -453,6 +464,20 @@ pub struct CorpusKill {
 mod rate_limit_tests {
     use super::*;
 
+
+    #[test]
+    fn expired_killmails_are_removed() {
+        let cache = KillCache::new("test", false);
+        let old = now_unix() - 7200;
+        let fresh = now_unix() - 60;
+        cache.add_killmail(1, CachedKillmail { killmail_id: 1, killmail_time: format_kill_time(old), ..Default::default() });
+        cache.add_killmail(2, CachedKillmail { killmail_id: 2, killmail_time: format_kill_time(fresh), ..Default::default() });
+        assert_eq!(cache.len(), 2);
+        let recent = cache.get_recent_kills();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].killmail_id, 2);
+        assert_eq!(cache.len(), 1, "expired entries must be evicted from the map");
+    }
     #[test]
     fn retry_after_is_parsed() {
         let mut headers = reqwest::header::HeaderMap::new();
