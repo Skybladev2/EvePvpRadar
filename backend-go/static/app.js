@@ -87,6 +87,18 @@ function clearShownTooltip() {
 // Dismiss a stale pinned CSS tooltip as soon as the user scrolls away.
 if (touchPrimaryInput) {
   document.addEventListener("scroll", clearShownTooltip, { passive: true });
+// Make the trade hub name and its checkbox cell toggle the row checkbox, so the
+// whole label is a hit target instead of just the small checkbox.
+document.addEventListener("click", function(e) {
+  const cell = e.target.closest(".hubs-jump-clones-table td.hub-name, .hubs-jump-clones-table td.hub-checkbox");
+  if (!cell || e.target.closest("button, a, input")) return;
+  const row = cell.closest("tr");
+  const cb = row && row.querySelector("input.trade-hub-checkbox");
+  if (!cb) return;
+  cb.checked = !cb.checked;
+  cb.dispatchEvent(new Event("change", { bubbles: true }));
+});
+
 }
 
 // Suppress CSS [data-tooltip] tooltips in a container (mobile sticky hover fix).
