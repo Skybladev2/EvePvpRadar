@@ -1120,9 +1120,6 @@
         .hubs-jump-clones-error {
             color: #c66;
         }
-        .hubs-jump-clones-table td.hub-name {
-            cursor: pointer;
-        }
         .hubs-jump-clones-table td.hub-name:hover,
         .hubs-jump-clones-table td.hub-checkbox:hover {
             color: #4fc3f7;
@@ -1131,13 +1128,23 @@
             padding-right: 0;
             padding-left: 0.375rem;
             vertical-align: middle;
+        }
+        .hubs-jump-clones-table .hub-checkbox-label {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            cursor: pointer;
+        }
+        .hubs-jump-clones-table label.station-text {
+            flex: 1 1 auto;
+            min-width: 0;
             cursor: pointer;
         }
         .hubs-jump-clones-table .hub-checkbox input {
             cursor: pointer;
             accent-color: #4fc3f7;
-            width: 1rem;
-            height: 1rem;
+            width: 0.875rem;
+            height: 0.875rem;
         }
         .jump-clone-destination-btn {
             background-color: #3a3a3a;

@@ -317,11 +317,15 @@ pub fn render_jump_clone_table_html(world: &World, route: &RouteFinder) -> Strin
         };
         let hub_system_name = row.hub_station.as_ref().map(|h| h.1.clone()).unwrap_or_else(|| row.hub_name.clone());
         let hub_station_id = row.hub_station.as_ref().map(|h| h.2).unwrap_or(0);
-        b.push_str("<tr><td class='hub-checkbox'><input type='checkbox' class='trade-hub-checkbox' data-trade-hub='");
+        b.push_str("<tr><td class='hub-checkbox'><label class='hub-checkbox-label'><input type='checkbox' id='hub-cb-");
+        b.push_str(&row.hub_system_id.to_string());
+        b.push_str("' class='trade-hub-checkbox' data-trade-hub='");
         b.push_str(&html_escape(&row.hub_name.to_lowercase()));
-        b.push_str("' checked></td><td class='hub-name'><div class='station-with-btn'><span class='station-text'>");
+        b.push_str("' checked></label></td><td class='hub-name'><div class='station-with-btn'><label class='station-text' for='hub-cb-");
+        b.push_str(&row.hub_system_id.to_string());
+        b.push_str("'>");
         b.push_str(&html_escape(&hub_text));
-        b.push_str("</span><button class='jump-clone-destination-btn' data-system-id='");
+        b.push_str("</label><button class='jump-clone-destination-btn' data-system-id='");
         b.push_str(&row.hub_system_id.to_string());
         b.push_str("' data-system-name='");
         b.push_str(&html_escape(&hub_system_name));

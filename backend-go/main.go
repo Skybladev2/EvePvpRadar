@@ -5430,11 +5430,15 @@ func renderJumpCloneTableHTML() string {
 			hubStationID = row.HubStation.StationID
 		}
 		// Hub cell + button
-		b.WriteString("<tr><td class='hub-checkbox'><input type='checkbox' class='trade-hub-checkbox' data-trade-hub='")
+		b.WriteString("<tr><td class='hub-checkbox'><label class='hub-checkbox-label'><input type='checkbox' id='hub-cb-")
+		b.WriteString(strconv.Itoa(row.HubSystemID))
+		b.WriteString("' class='trade-hub-checkbox' data-trade-hub='")
 		b.WriteString(template.HTMLEscapeString(strings.ToLower(row.HubName)))
-		b.WriteString("' checked></td><td class='hub-name'><div class='station-with-btn'><span class='station-text'>")
+		b.WriteString("' checked></label></td><td class='hub-name'><div class='station-with-btn'><label class='station-text' for='hub-cb-")
+		b.WriteString(strconv.Itoa(row.HubSystemID))
+		b.WriteString("'>")
 		b.WriteString(template.HTMLEscapeString(hubText))
-		b.WriteString("</span><button class='jump-clone-destination-btn' data-system-id='")
+		b.WriteString("</label><button class='jump-clone-destination-btn' data-system-id='")
 		b.WriteString(strconv.Itoa(row.HubSystemID))
 		b.WriteString("' data-system-name='")
 		b.WriteString(template.HTMLEscapeString(hubSystemName))
